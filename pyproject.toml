@@ -1,0 +1,42 @@
+[project]
+name = "diffmind"
+version = "0.1.0"
+description = "Local-first semantic PDF memory and comparison"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+  "typer>=0.12",
+  "rich>=13",
+  "pydantic>=2.7",
+  "pydantic-settings>=2.3",
+  "pymupdf>=1.24",
+  "httpx>=0.27",
+  "python-dateutil>=2.9",
+  "rapidfuzz>=3.9",
+  "fastapi>=0.140.13",
+  "uvicorn>=0.51.0",
+  "python-multipart>=0.0.32",
+]
+
+[project.scripts]
+diffmind = "diffmind.cli:app"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/diffmind"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+  "integration: live API tests (optional)",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.6", "pytest-cov", "reportlab>=4.0"]

@@ -1,0 +1,1 @@
+"""Local DiffMind web UI."""

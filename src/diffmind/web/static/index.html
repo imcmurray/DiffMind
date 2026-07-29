@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>DiffMind — PDF Memory Diff</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="bg-grid"></div>
+  <header class="top">
+    <div class="brand">
+      <div class="logo">Δ</div>
+      <div>
+        <h1>DiffMind</h1>
+        <p class="tag">Local-first semantic PDF memory &amp; comparison</p>
+      </div>
+    </div>
+    <div class="header-actions">
+      <span id="health" class="pill">…</span>
+      <button type="button" class="btn ghost" id="btn-demo">Run demo</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="panel">
+      <h2>1. Ingest PDF</h2>
+      <p class="hint">Create a memory from a text PDF. Future compares reuse this memory — no re-read of the old file.</p>
+      <form id="form-ingest" class="stack">
+        <label class="drop" id="drop-ingest">
+          <input type="file" id="file-ingest" accept=".pdf,application/pdf" hidden />
+          <span class="drop-title">Drop PDF here or click to choose</span>
+          <span class="drop-name" id="name-ingest">No file selected</span>
+        </label>
+        <input type="text" id="title-ingest" placeholder="Optional title override" />
+        <button type="submit" class="btn primary">Ingest memory</button>
+      </form>
+      <div id="ingest-result" class="result hidden"></div>
+    </section>
+
+    <section class="panel">
+      <h2>2. Compare</h2>
+      <p class="hint">Pick the older memory, then either another stored memory or a new PDF.</p>
+      <form id="form-compare" class="stack">
+        <label>
+          Old memory (baseline)
+          <select id="old-memory" required>
+            <option value="">— select memory —</option>
+          </select>
+        </label>
+        <label>
+          New memory (optional — use a stored version)
+          <select id="new-memory">
+            <option value="">— or upload a PDF below —</option>
+          </select>
+        </label>
+        <div class="or-divider">or new PDF file</div>
+        <label class="drop" id="drop-compare">
+          <input type="file" id="file-compare" accept=".pdf,application/pdf" hidden />
+          <span class="drop-title">Drop new PDF or click</span>
+          <span class="drop-name" id="name-compare">No file selected</span>
+        </label>
+        <input type="text" id="title-compare" placeholder="Optional title for new PDF (upload only)" />
+        <label class="check">
+          <input type="checkbox" id="force" checked /> Force compare (ignore identity warning)
+        </label>
+        <button type="submit" class="btn primary">Compare</button>
+      </form>
+    </section>
+
+    <section class="panel memories">
+      <div class="row-between">
+        <h2>Stored memories</h2>
+        <button type="button" class="btn ghost sm" id="btn-refresh">Refresh</button>
+      </div>
+      <div id="memory-list" class="memory-list">
+        <p class="hint">Loading…</p>
+      </div>
+    </section>
+
+    <section class="panel report-panel wide">
+      <h2>Change report</h2>
+      <div id="report" class="report empty">
+        <p class="hint">Run the demo or compare two versions to see results here.</p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <span>DiffMind local UI · no cloud by default</span>
+    <span id="store-path"></span>
+  </footer>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
