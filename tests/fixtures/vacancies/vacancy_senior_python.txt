@@ -1,0 +1,41 @@
+VACANCY ANNOUNCEMENT
+
+Position Title: Senior Python Backend Engineer
+Series and Grade: GS-2210-13
+Announcement Number: DEMO-2026-0142
+Location: Salt Lake City, UT
+
+SUMMARY
+The agency seeks an experienced backend engineer to design and operate APIs and
+data pipelines supporting court case management systems. Work is local-first and
+privacy-sensitive.
+
+DUTIES
+- Design and implement FastAPI microservices for docket and calendar workflows
+- Build reliable Python data pipelines with PostgreSQL and Redis
+- Deploy and operate services on AWS with Docker and Kubernetes
+- Improve observability, testing, and on-call readiness
+- Mentor junior engineers and review critical path code
+
+REQUIREMENTS
+- Bachelor's degree in Computer Science or related field
+- 5+ years of professional software engineering experience
+- Strong experience with Python and REST APIs
+- Experience with PostgreSQL and SQL
+- Experience with Docker and Linux environments
+- Ability to obtain and maintain a public trust clearance
+
+PREFERRED QUALIFICATIONS
+- Kubernetes and AWS production experience
+- FastAPI or similar async Python frameworks
+- Court, judicial, or federal systems experience
+- Terraform and CI/CD pipelines
+- Redis, Kafka, or event-driven architectures
+
+EDUCATION
+Bachelor's degree in Computer Science, Information Systems, or related field.
+Master's preferred but not required.
+
+HOW YOU WILL BE EVALUATED
+Candidates will be evaluated on technical skill match, specialized experience,
+and ability to communicate complex systems clearly.

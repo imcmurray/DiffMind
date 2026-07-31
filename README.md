@@ -1,12 +1,15 @@
 # DiffMind
 
-**Local-first semantic PDF memory and comparison.**
+**Local-first semantic PDF memory and comparison** — plus batch **candidate/resume normalization** into an LLM-ready corpus.
 
 Ingest a PDF into a durable memory, then compare a later version — without re-reading the old PDF. First high-value use case: **judge anticipated-hearing calendars** (hour-apart PDFs → entry-level text + visual diffs).
 
 ```bash
 diffmind ingest old.pdf
 diffmind compare <memory_id> new.pdf --force
+
+# Batch resumes → standardized LLM pack
+diffmind candidates ./resumes/ -o ./corpus
 ```
 
 ---
@@ -79,6 +82,40 @@ Memory-vs-memory (after both are ingested):
 ```bash
 uv run diffmind compare <old_id> <new_id> --store "$STORE" --force
 ```
+
+### Candidate corpus (resumes + vacancy → ranked shortlist)
+
+Drop a folder of PDF/DOCX/TXT resumes **and a vacancy announcement** to get a standardized candidate view **plus offline scores** (skills / years / title / education). Output is ready for a hiring panel or an LLM follow-up.
+
+```bash
+# Resumes only → normalized corpus
+uv run diffmind candidates ./resumes/ -o ./candidate-corpus
+
+# Resumes + vacancy announcement → ranked shortlist (recommended)
+uv run diffmind candidates ./resumes/ \
+  --vacancy ./vacancy_announcement.pdf \
+  -o ./corpus
+
+# Same with --job alias, or inline text
+uv run diffmind candidates a.pdf b.docx \
+  --job ./jd.md -o ./corpus
+
+uv run diffmind candidates ./resumes/ \
+  --job-text "Senior Python engineer, 5+ years, FastAPI, PostgreSQL, AWS" \
+  -o ./corpus
+```
+
+| Output | Purpose |
+|--------|---------|
+| `corpus.json` | Full structured corpus + vacancy + ratings |
+| `rankings.md` / `rankings.json` | **Scored shortlist** (when vacancy given) |
+| `candidates.md` | Overview table + per-candidate detail |
+| `llm_pack.md` | Vacancy + rankings + candidates — **paste into an LLM** to refine |
+| `by_candidate/*.json` | One file per candidate (includes `rating` when scored) |
+
+**Scoring (offline, no API key):** required-skill match 45% · years 20% · title/role keywords 20% · education 15%. Bands: `strong` ≥80 · `good` ≥60 · `partial` ≥40 · `weak` &lt;40.
+
+Vacancy parser mines title, GS series/grade, required years, required/preferred skills, education, and duties from USAJobs-style or plain JD text (PDF/DOCX/TXT).
 
 ### What “good” looks like
 

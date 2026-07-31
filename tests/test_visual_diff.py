@@ -3,10 +3,21 @@ from pathlib import Path
 from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas
 
-from diffmind.visual.pdf_visual_diff import build_visual_diff, cluster_entries, extract_lines
+from diffmind.visual.page_layers import is_template_line
+from diffmind.visual.pdf_visual_diff import (
+    build_visual_diff,
+    cluster_entries,
+    extract_lines,
+)
 
 
-def _cal_pdf(path: Path, entries: list[tuple[str, str, str]]) -> None:
+def _cal_pdf(
+    path: Path,
+    entries: list[tuple[str, str, str]],
+    *,
+    with_footer: bool = False,
+    last_comment: str = "Comment: reset from 01/01/2026",
+) -> None:
     """entries: (time, case, name)"""
     c = canvas.Canvas(str(path), pagesize=letter)
     c.setTitle("Anticipated Hearings")
@@ -25,7 +36,16 @@ def _cal_pdf(path: Path, entries: list[tuple[str, str, str]]) -> None:
         c.drawString(72, y, "Ch 7")
         y -= 14
         c.drawString(72, y, "Trustee: Jones tr")
+        y -= 14
+        c.drawString(72, y, last_comment)
         y -= 28
+    if with_footer:
+        # Classic calendar page chrome — must NOT enter entry bboxes / crops
+        c.setFont("Helvetica", 8)
+        c.drawString(72, 48, "Current as of 07/28/2026 at 3:38 PM")
+        c.drawString(300, 48, "Printed for Wednesday, August 12, 2026")
+        c.drawString(72, 34, "Parameters: Show Stricken, Show Watermark")
+        c.drawString(480, 34, "Page 26 of 26")
     c.save()
 
 
@@ -71,3 +91,196 @@ def test_cluster_time_entries(tmp_path: Path):
     lines = extract_lines(p)
     entries = cluster_entries(lines)
     assert len(entries) >= 2
+
+
+def test_template_line_detection():
+    assert is_template_line("Page 26 of 26")
+    assert is_template_line("Printed for Wednesday, August 12, 2026")
+    assert is_template_line("Current as of 07/28/2026 at 3:38 PM")
+    assert is_template_line("Parameters: Show Stricken, Show Watermark")
+    # Hearing content must never be treated as template
+    assert not is_template_line("02:00 PM")
+    assert not is_template_line("25-26485  Jason Michael Martinez")
+    assert not is_template_line("Stricken from the calendar")
+    assert not is_template_line("Comment: Trustee withdrew the motion")
+    # Geometric footer zone: short non-docket line near bottom of letter page
+    assert is_template_line("Some footer bit", y_mid=770, page_height=792)
+
+
+def test_footer_not_in_entry_bbox(tmp_path: Path):
+    """Page chrome is classified as template and never enters entry bboxes."""
+    p = tmp_path / "footer.pdf"
+    _cal_pdf(
+        p,
+        [("02:00 PM", "25-26485", "Jason Michael Martinez")],
+        with_footer=True,
+        last_comment="Comment: Trustee withdrew the motion (gci 7/6/26)",
+    )
+    lines = extract_lines(p, content_only=False)
+    # Template lines are kept (layered model) but not mixed into content roles
+    template_blob = "\n".join(L.text for L in lines if is_template_line(L.text, y_mid=L.y_mid, page_height=792))
+    assert "Printed for" in template_blob or any(
+        "Printed for" in L.text for L in lines
+    )
+    content_blob = "\n".join(L.text for L in lines if L.role.value == "content")
+    assert "Printed for" not in content_blob
+    assert "Page 26 of 26" not in content_blob
+
+    entries = cluster_entries(lines, page_height=792.0)
+    assert entries
+    # Entry must not extend into footer band (low PDF y)
+    main = max(entries, key=lambda e: len(e.text))
+    assert main.bbox[1] > 60, f"entry into footer: {main.bbox}"
+    assert "25-26485" in main.text
+    assert "Printed for" not in main.text
+    assert "Parameters" not in main.text
+
+
+def test_same_time_slot_splits_by_docket(tmp_path: Path):
+    """Many 01:30 PM hearings must be separate entries (not one mega-block)."""
+    p = tmp_path / "stack.pdf"
+    _cal_pdf(
+        p,
+        [
+            ("01:30 PM", "25-24897", "Victoria Alexandria Ekstrom"),
+            ("01:30 PM", "23-21941", "Opulent Vacations, Inc."),
+            ("01:30 PM", "25-24390", "Kiley Jo Templeman"),
+        ],
+    )
+    lines = extract_lines(p)
+    entries = cluster_entries(lines, page_height=792.0)
+    cases = set()
+    for e in entries:
+        cases |= e.cases
+    assert "25-24897" in cases
+    assert "23-21941" in cases
+    assert "25-24390" in cases
+    # Each primary docket should be its own entry
+    primaries = []
+    for e in entries:
+        m = __import__("re").search(r"\b\d{2}-\d{3,6}\b", e.text)
+        if m:
+            primaries.append(m.group(0))
+    assert primaries.count("25-24897") == 1
+    assert primaries.count("23-21941") >= 1
+    # No entry should own 3 different dockets
+    assert all(len(e.cases) <= 2 for e in entries)
+
+
+def test_same_docket_not_false_added(tmp_path: Path):
+    """If 25-24897 exists on both sides, it must not become ADDED."""
+    old_p = tmp_path / "old.pdf"
+    new_p = tmp_path / "new.pdf"
+    _cal_pdf(
+        old_p,
+        [
+            ("01:30 PM", "25-24812", "David Dalton"),
+            ("01:30 PM", "25-24897", "Victoria Alexandria Ekstrom"),
+            ("01:30 PM", "25-24390", "Kiley Jo Templeman"),
+        ],
+    )
+    _cal_pdf(
+        new_p,
+        [
+            ("01:30 PM", "25-24812", "David Dalton"),
+            ("01:30 PM", "25-24897", "Victoria Alexandria Ekstrom"),
+            ("01:30 PM", "25-24390", "Kiley Jo Templeman"),
+            ("01:30 PM", "26-99999", "Brand New Hearing"),  # truly added
+        ],
+    )
+    result = build_visual_diff(old_p, new_p, tmp_path / "vis_add")
+    added_labels = " ".join(sc.get("label", "") + sc.get("callout", "") for sc in result.scenes if sc["kind"] == "added")
+    assert "25-24897" not in added_labels
+    assert result.entry_stats.get("added", 0) >= 1
+    assert any("26-99999" in (sc.get("label") or "") for sc in result.scenes if sc["kind"] == "added")
+
+
+def test_insertion_band_is_thin():
+    from diffmind.visual.pdf_visual_diff import EntryUnit, _insertion_band
+
+    prev = EntryUnit(
+        page=0,
+        lines=[],
+        text="25-00001",
+        fingerprint="a",
+        bbox=(40, 100, 500, 140),
+    )
+    nxt = EntryUnit(
+        page=0,
+        lines=[],
+        text="25-00002",
+        fingerprint="b",
+        bbox=(40, 400, 500, 440),  # large gap
+    )
+    band = _insertion_band(prev, nxt, (0, 0, 612, 792))
+    assert (band[3] - band[1]) <= 28, band
+    # Band sits near the following hearing, not filling 100→400
+    assert band[1] >= 350
+
+
+def test_describe_comment_change():
+    from diffmind.visual.pdf_visual_diff import EntryUnit, describe_hearing_change
+    from diffmind.visual.page_layers import PageRole
+
+    old = EntryUnit(
+        page=0,
+        lines=[],
+        text="02:00 PM\n25-02142\nMorrison tr v. Johnson\nComment: Reset from 06/16/2026 at 01:30 PM",
+        fingerprint="x",
+        bbox=(40, 100, 500, 160),
+        role=PageRole.CONTENT,
+    )
+    new = EntryUnit(
+        page=0,
+        lines=[],
+        text="02:00 PM\n25-02142\nMorrison tr v. Johnson\nStricken - Rescheduled\nComment: Reset for 09/30/2026 at 02:00 PM",
+        fingerprint="y",
+        bbox=(40, 100, 500, 180),
+        role=PageRole.CONTENT,
+    )
+    headline, detail, bullets = describe_hearing_change(old, new)
+    assert "Comment" in headline or "comment" in detail.lower() or any("Comment" in b for b in bullets)
+    assert "25-02142" in headline
+    assert bullets
+
+
+def test_visual_diff_ignores_footer_noise(tmp_path: Path):
+    """Same hearing content + different print footer must not become a hearing 'change'."""
+    old_p = tmp_path / "old.pdf"
+    new_p = tmp_path / "new.pdf"
+    _cal_pdf(
+        old_p,
+        [("02:00 PM", "25-26485", "Jason Michael Martinez")],
+        with_footer=True,
+        last_comment="Comment: Trustee withdrew the motion (gci 7/6/26)",
+    )
+    # New calendar: same content, different print stamp time in footer only
+    c = canvas.Canvas(str(new_p), pagesize=letter)
+    y = 720
+    c.setFont("Helvetica", 11)
+    c.drawString(72, y, "02:00 PM")
+    y -= 14
+    c.drawString(72, y, "25-26485")
+    y -= 14
+    c.drawString(72, y, "Jason Michael Martinez")
+    y -= 14
+    c.drawString(72, y, "Ch 7")
+    y -= 14
+    c.drawString(72, y, "Trustee: Jones tr")
+    y -= 14
+    c.drawString(72, y, "Comment: Trustee withdrew the motion (gci 7/6/26)")
+    c.setFont("Helvetica", 8)
+    c.drawString(72, 48, "Current as of 08/12/2026 at 9:00 AM")  # different stamp
+    c.drawString(300, 48, "Printed for Thursday, August 13, 2026")
+    c.drawString(480, 34, "Page 1 of 1")
+    c.save()
+
+    out = tmp_path / "vis"
+    result = build_visual_diff(old_p, new_p, out)
+    # Footer-only delta must not surface as entry change/remove/add
+    assert result.entry_stats.get("changed", 0) == 0
+    assert result.entry_stats.get("removed", 0) == 0
+    assert result.entry_stats.get("added", 0) == 0
+    # But layered meta should report template chrome change
+    assert result.layers.get("template_changed") is True
+    assert result.layers.get("template_only_delta") is True

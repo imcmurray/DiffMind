@@ -6,6 +6,10 @@ Each change is a *scene*:
   - changed: amber on both sides
 
 Images are cropped around the change + nearby hearings (context), not full pages.
+
+Page elements are classified into layers (see page_layers.py):
+  content | structure | template | decoration
+Only **content** drives hearing scenes; **template** chrome is meta-only.
 """
 
 from __future__ import annotations
@@ -21,10 +25,22 @@ from rapidfuzz import fuzz
 
 from diffmind.util.hashing import normalize_text
 from diffmind.util.text import collapse_ws
+from diffmind.visual.page_layers import (
+    FOOTER_ZONE,
+    HEADER_ZONE,
+    LayerDiff,
+    PageRole,
+    build_layer_snapshot,
+    classify_line,
+    diff_layers,
+    is_template_line,
+    is_time_line,
+)
 
-_TIME_RE = re.compile(r"^\s*\d{1,2}:\d{2}\s*(?:AM|PM|am|pm)?\s*$")
-_TIME_LINE = re.compile(r"^\s*\d{1,2}:\d{2}\s*(?:AM|PM)", re.I)
+# Re-export for tests / callers that imported from this module
 _CASE_RE = re.compile(r"\b\d{2}-\d{3,6}\b")
+_HEADER_ZONE = HEADER_ZONE
+_FOOTER_ZONE = FOOTER_ZONE
 
 
 @dataclass
@@ -33,6 +49,7 @@ class TextLine:
     text: str
     bbox: tuple[float, float, float, float]
     y_mid: float
+    role: PageRole = PageRole.UNKNOWN
 
 
 @dataclass
@@ -42,6 +59,7 @@ class EntryUnit:
     text: str
     fingerprint: str
     bbox: tuple[float, float, float, float]
+    role: PageRole = PageRole.CONTENT
 
     @property
     def cases(self) -> set[str]:
@@ -76,6 +94,7 @@ class VisualDiffResult:
     summary: str
     entry_stats: dict[str, int]
     scenes: list[dict] = field(default_factory=list)
+    layers: dict = field(default_factory=dict)  # LayerDiff.to_dict()
 
 
 def _union_bbox(boxes: list[tuple[float, float, float, float]]) -> tuple[float, float, float, float]:
@@ -103,17 +122,27 @@ def _expand_bbox(
 
 
 def _is_time_line(text: str) -> bool:
-    t = text.strip()
-    return bool(_TIME_RE.match(t) or _TIME_LINE.match(t))
+    return is_time_line(text)
 
 
-def extract_lines(pdf_path: Path, *, max_pages: int = 100) -> list[TextLine]:
+def extract_lines(
+    pdf_path: Path,
+    *,
+    max_pages: int = 100,
+    content_only: bool = False,
+) -> list[TextLine]:
+    """Extract text lines with page-element roles.
+
+    By default keeps **all** layers (template/structure/content/decoration) so
+    callers can run layered compare. Pass content_only=True to skip chrome.
+    """
     lines: list[TextLine] = []
     doc = fitz.open(pdf_path)
     try:
         n = min(doc.page_count, max_pages)
         for pi in range(n):
             page = doc[pi]
+            page_h = float(page.rect.height) or 792.0
             d = page.get_text("dict")
             for block in d.get("blocks", []):
                 if block.get("type") != 0:
@@ -132,78 +161,192 @@ def extract_lines(pdf_path: Path, *, max_pages: int = 100) -> list[TextLine]:
                     if not bb:
                         continue
                     x0, y0, x1, y1 = map(float, bb)
+                    y_mid = (y0 + y1) / 2
+                    role = classify_line(text, y_mid=y_mid, page_height=page_h)
+                    if content_only and role != PageRole.CONTENT:
+                        continue
                     lines.append(
-                        TextLine(page=pi, text=text, bbox=(x0, y0, x1, y1), y_mid=(y0 + y1) / 2)
+                        TextLine(
+                            page=pi,
+                            text=text,
+                            bbox=(x0, y0, x1, y1),
+                            y_mid=y_mid,
+                            role=role,
+                        )
                     )
     finally:
         doc.close()
     return lines
 
 
-def _make_entry(page: int, chunk: list[TextLine]) -> EntryUnit:
-    text = "\n".join(L.text for L in chunk)
-    bbox = _union_bbox([L.bbox for L in chunk])
-    fp = normalize_text(text)
+def lines_for_role(lines: list[TextLine], *roles: PageRole) -> list[TextLine]:
+    want = set(roles)
+    return [L for L in lines if L.role in want]
+
+
+def _content_lines(
+    chunk: list[TextLine],
+    *,
+    page_height: float | None = None,
+) -> list[TextLine]:
+    """Keep only content-role lines inside a hearing chunk."""
+    kept: list[TextLine] = []
+    for L in chunk:
+        role = L.role
+        if role == PageRole.UNKNOWN:
+            role = classify_line(L.text, y_mid=L.y_mid, page_height=page_height)
+        if role != PageRole.CONTENT:
+            continue
+        kept.append(L)
+    return kept if kept else []
+
+
+def _primary_case(text: str) -> str | None:
+    """First docket number in reading order — identity for calendar hearings."""
+    found = _CASE_RE.findall(text or "")
+    return found[0] if found else None
+
+
+def _is_hearing_start(line: TextLine) -> bool:
+    """True when this line begins a new hearing block.
+
+    Court calendars often stack many matters at the same clock time:
+      01:30 PM  25-24897  Victoria Ekstrom
+      …
+      01:30 PM  23-21941  Opulent Vacations
+    We must split on each of those rows, not only on a change of clock time.
+    """
+    t = (line.text or "").strip()
+    if not t:
+        return False
+    if _is_time_line(t):
+        return True
+    # Case id near the start of the line (header row), not buried in "related document(s):57"
+    m = _CASE_RE.search(t)
+    if not m:
+        return False
+    if m.start() > 24:
+        return False
+    if re.search(r"(?i)related\s+document", t):
+        return False
+    # Prefer lines that look like "25-24897  Name" / "25-24897 Name"
+    after = t[m.end() :].strip()
+    if after and (after[0].isalpha() or after[0] in "—–-"):
+        return True
+    # Bare case number alone on a line (name on next line)
+    if not after or len(after) < 3:
+        return True
+    return False
+
+
+def _make_entry(
+    page: int,
+    chunk: list[TextLine],
+    *,
+    page_height: float | None = None,
+) -> EntryUnit | None:
+    content = _content_lines(chunk, page_height=page_height)
+    if not content:
+        return None
+    text = "\n".join(L.text for L in content)
+    bbox = _union_bbox([L.bbox for L in content])
     cases = _CASE_RE.findall(text)
-    times = [L.text.strip() for L in chunk if _is_time_line(L.text)]
-    if cases or times:
-        fp = normalize_text(" | ".join(times + cases + [fp[:120]]))
-    return EntryUnit(page=page, lines=chunk, text=text, fingerprint=fp, bbox=bbox)
+    times = [L.text.strip() for L in content if _is_time_line(L.text)]
+    # Fingerprint is docket-primary so multi-slot reordering still matches
+    primary = cases[0] if cases else None
+    if primary:
+        fp = normalize_text(" | ".join([primary] + times[:1] + [text[:160]]))
+    elif times:
+        fp = normalize_text(" | ".join(times + [text[:160]]))
+    else:
+        fp = normalize_text(text)
+    return EntryUnit(
+        page=page,
+        lines=content,
+        text=text,
+        fingerprint=fp,
+        bbox=bbox,
+        role=PageRole.CONTENT,
+    )
+
+
+def _split_chunk_on_hearing_starts(chunk: list[TextLine]) -> list[list[TextLine]]:
+    """Split a line run into one chunk per hearing start."""
+    if not chunk:
+        return []
+    starts = [i for i, L in enumerate(chunk) if _is_hearing_start(L)]
+    if not starts:
+        return [chunk]
+    # Leading preamble (rare) attaches to first hearing
+    if starts[0] != 0:
+        starts = [0] + starts
+    out: list[list[TextLine]] = []
+    for si, start in enumerate(starts):
+        end = starts[si + 1] if si + 1 < len(starts) else len(chunk)
+        sub = chunk[start:end]
+        if sub:
+            out.append(sub)
+    return out
 
 
 def cluster_entries(lines: list[TextLine], *, page_height: float | None = None) -> list[EntryUnit]:
+    """Cluster **content** lines into one EntryUnit per hearing (docket-aware)."""
     if not lines:
         return []
     by_page: dict[int, list[TextLine]] = {}
     for ln in lines:
+        role = ln.role
+        if role == PageRole.UNKNOWN:
+            role = classify_line(ln.text, y_mid=ln.y_mid, page_height=page_height)
+            ln.role = role
+        if role != PageRole.CONTENT:
+            continue
         by_page.setdefault(ln.page, []).append(ln)
 
     entries: list[EntryUnit] = []
-    max_h = (page_height or 800) * 0.35
+    max_h = min(220.0, (page_height or 800) * 0.28)
+    ph = page_height
 
     for page, page_lines in sorted(by_page.items()):
         page_lines = sorted(page_lines, key=lambda L: (L.y_mid, L.bbox[0]))
-        time_idxs = [i for i, L in enumerate(page_lines) if _is_time_line(L.text)]
+        if not page_lines:
+            continue
+
+        # Primary split: each hearing start (time row and/or docket header)
+        raw_chunks = _split_chunk_on_hearing_starts(page_lines)
         page_ents: list[EntryUnit] = []
+        for chunk in raw_chunks:
+            e = _make_entry(page, chunk, page_height=ph)
+            if e is not None:
+                page_ents.append(e)
 
-        if len(time_idxs) >= 2:
-            starts = time_idxs + [len(page_lines)]
-            for si, start in enumerate(starts[:-1]):
-                chunk = page_lines[start : starts[si + 1]]
-                if chunk:
-                    page_ents.append(_make_entry(page, chunk))
-        else:
-            heights = [L.bbox[3] - L.bbox[1] for L in page_lines]
-            med_h = sorted(heights)[len(heights) // 2] if heights else 10.0
-            gap_thresh = max(8.0, med_h * 1.75)
-            chunk = [page_lines[0]]
-            for prev, cur in zip(page_lines, page_lines[1:]):
-                if cur.bbox[1] - prev.bbox[3] > gap_thresh:
-                    page_ents.append(_make_entry(page, chunk))
-                    chunk = [cur]
-                else:
-                    chunk.append(cur)
-            if chunk:
-                page_ents.append(_make_entry(page, chunk))
-
+        # Safety: still-too-tall blocks → re-split on inner hearing starts / pack
         for e in page_ents:
             h = e.bbox[3] - e.bbox[1]
-            if h <= max_h or len(e.lines) < 8:
+            n_cases = len(set(_CASE_RE.findall(e.text)))
+            if h <= max_h and n_cases <= 1:
                 entries.append(e)
                 continue
-            sub_times = [i for i, L in enumerate(e.lines) if _is_time_line(L.text)]
-            if len(sub_times) >= 2:
-                starts = sub_times + [len(e.lines)]
-                for si, start in enumerate(starts[:-1]):
-                    sub = e.lines[start : starts[si + 1]]
-                    if sub:
-                        entries.append(_make_entry(page, sub))
+            # Multiple dockets glued together — split again on starts inside the entry
+            inner = _split_chunk_on_hearing_starts(e.lines)
+            if len(inner) > 1:
+                for sub in inner:
+                    se = _make_entry(page, sub, page_height=ph)
+                    if se is not None and (se.bbox[3] - se.bbox[1]) <= max_h * 1.2:
+                        entries.append(se)
+                    elif se is not None:
+                        # last resort: pack
+                        pack = max(3, len(se.lines) // 2)
+                        for i in range(0, len(se.lines), pack):
+                            pe = _make_entry(page, se.lines[i : i + pack], page_height=ph)
+                            if pe:
+                                entries.append(pe)
             else:
-                pack = max(4, len(e.lines) // 3)
+                pack = max(3, len(e.lines) // 3)
                 for i in range(0, len(e.lines), pack):
-                    sub = e.lines[i : i + pack]
-                    if sub:
-                        entries.append(_make_entry(page, sub))
+                    pe = _make_entry(page, e.lines[i : i + pack], page_height=ph)
+                    if pe:
+                        entries.append(pe)
     return entries
 
 
@@ -213,16 +356,57 @@ def match_entries(
     *,
     min_score: float = 0.82,
 ) -> tuple[list[tuple[EntryUnit, EntryUnit, float]], list[EntryUnit], list[EntryUnit]]:
+    """Pair hearings. Docket numbers never fuzzy-cross; primary case is 1:1 first."""
+    used_old: set[int] = set()
+    used_new: set[int] = set()
+    pairs: list[tuple[EntryUnit, EntryUnit, float]] = []
+
+    # Phase 1 — exact primary docket match (handles multi-hearing same clock time)
+    old_by_primary: dict[str, list[int]] = {}
+    for i, o in enumerate(old_e):
+        pc = _primary_case(o.text)
+        if pc:
+            old_by_primary.setdefault(pc, []).append(i)
+    new_by_primary: dict[str, list[int]] = {}
+    for j, n in enumerate(new_e):
+        pc = _primary_case(n.text)
+        if pc:
+            new_by_primary.setdefault(pc, []).append(j)
+
+    for case, old_idxs in old_by_primary.items():
+        new_idxs = new_by_primary.get(case) or []
+        # Pair in document order when the same docket appears multiple times
+        for k, i in enumerate(old_idxs):
+            if i in used_old:
+                continue
+            if k >= len(new_idxs):
+                break
+            j = new_idxs[k]
+            if j in used_new:
+                # find next free new with same primary
+                j = next((jj for jj in new_idxs if jj not in used_new), None)
+                if j is None:
+                    break
+            o, n = old_e[i], new_e[j]
+            body = fuzz.token_set_ratio(o.fingerprint, n.fingerprint) / 100.0
+            sc = 1.0 if o.fingerprint == n.fingerprint else max(0.92, body)
+            used_old.add(i)
+            used_new.add(j)
+            pairs.append((o, n, sc))
+
+    # Phase 2 — fuzzy for remainder (no docket conflict)
     scores: list[tuple[float, int, int]] = []
     for i, o in enumerate(old_e):
+        if i in used_old:
+            continue
         oc = o.cases
         for j, n in enumerate(new_e):
+            if j in used_new:
+                continue
             nc = n.cases
             if oc and nc and not (oc & nc):
-                continue
-            if o.fingerprint == n.fingerprint:
-                sc = 1.0
-            elif oc and nc and (oc & nc):
+                continue  # hard rule: disjoint dockets never match
+            if oc and nc and (oc & nc):
                 body = fuzz.token_set_ratio(o.fingerprint, n.fingerprint) / 100.0
                 sc = max(0.9, body)
             else:
@@ -235,9 +419,6 @@ def match_entries(
                 scores.append((sc, i, j))
 
     scores.sort(reverse=True)
-    used_old: set[int] = set()
-    used_new: set[int] = set()
-    pairs: list[tuple[EntryUnit, EntryUnit, float]] = []
     for sc, i, j in scores:
         if i in used_old or j in used_new:
             continue
@@ -289,28 +470,39 @@ def _insertion_band(
     nxt: EntryUnit | None,
     page_rect: tuple[float, float, float, float] | None,
     fallback: EntryUnit | None = None,
+    *,
+    max_band_h: float = 22.0,
 ) -> tuple[float, float, float, float]:
-    """Thin horizontal band where an entry was inserted/removed."""
+    """Thin horizontal band where an entry was inserted/removed.
+
+    Never fills the whole gap between distant neighbors (that painted a green
+    wash over half the page and looked like the hearing already existed).
+    """
     x0 = 40.0
     x1 = 560.0
     if page_rect:
         x0 = page_rect[0] + 20
         x1 = page_rect[2] - 20
+
+    def _thin(y_center: float) -> tuple[float, float, float, float]:
+        half = max_band_h / 2
+        return (x0, y_center - half, x1, y_center + half)
+
     if prev and nxt:
-        y0 = prev.bbox[3] + 2
-        y1 = max(y0 + 14, nxt.bbox[1] - 2)
-        if y1 - y0 < 12:
-            mid = (prev.bbox[3] + nxt.bbox[1]) / 2
-            y0, y1 = mid - 8, mid + 8
-        return (x0, y0, x1, y1)
+        gap_top = prev.bbox[3] + 2
+        gap_bot = nxt.bbox[1] - 2
+        if gap_bot > gap_top + max_band_h:
+            # Large gap: pin a thin band just above the following hearing
+            return _thin(nxt.bbox[1] - max_band_h / 2 - 2)
+        mid = (gap_top + max(gap_bot, gap_top + 12)) / 2
+        return _thin(mid)
     if prev:
-        return (x0, prev.bbox[3] + 2, x1, prev.bbox[3] + 18)
+        return (x0, prev.bbox[3] + 2, x1, prev.bbox[3] + 2 + max_band_h)
     if nxt:
-        return (x0, max(0, nxt.bbox[1] - 18), x1, nxt.bbox[1] - 2)
+        return (x0, max(0.0, nxt.bbox[1] - max_band_h - 2), x1, nxt.bbox[1] - 2)
     if fallback:
-        y = fallback.bbox[1]
-        return (x0, y - 10, x1, y + 10)
-    return (x0, 200, x1, 218)
+        return _thin(fallback.bbox[1])
+    return (x0, 200, x1, 200 + max_band_h)
 
 
 def _entry_label(e: EntryUnit) -> str:
@@ -322,15 +514,124 @@ def _entry_label(e: EntryUnit) -> str:
     return collapse_ws(e.text)[:48]
 
 
-_NOISE = re.compile(
-    r"(?i)page\s+\d+\s+of\s+\d+|printed for|current as of|u\.s\.\s*bankruptcy|"
-    r"district of utah|passcode|meeting id|zoomgov|honorable\s+"
-)
+def _party_hint(e: EntryUnit) -> str | None:
+    """Best-effort party/name line for human captions."""
+    for L in e.lines[:6]:
+        t = L.text.strip()
+        if not t:
+            continue
+        if re.search(r"(?i)^(moving|matter|comment|trustee|ch\s*\d|stricken)", t):
+            continue
+        # "01:30 PM  25-24897  Name…" or "25-24897  Name"
+        m = _CASE_RE.search(t)
+        if m:
+            rest = t[m.end() :].strip(" —–-\t")
+            if rest and re.search(r"[A-Za-z]{2,}", rest) and len(rest) < 60:
+                return collapse_ws(rest)
+            continue
+        if _is_time_line(t):
+            continue
+        if re.search(r"[A-Za-z]{2,}", t) and len(t) < 55 and not t.endswith(":"):
+            return collapse_ws(t)
+    return None
+
+
+def _field_line(text: str, key: str) -> str | None:
+    """Pull 'Comment: …' / 'Matter: …' style field bodies."""
+    for line in (text or "").splitlines():
+        m = re.match(rf"(?i)^\s*{re.escape(key)}\s*:\s*(.+)\s*$", line.strip())
+        if m:
+            return collapse_ws(m.group(1))
+    # Inline
+    m = re.search(rf"(?i)\b{re.escape(key)}\s*:\s*(.+?)(?:\n|$)", text or "")
+    if m:
+        return collapse_ws(m.group(1))[:200]
+    return None
+
+
+def _has_stricken(text: str) -> bool:
+    return bool(re.search(r"(?i)stricken", text or ""))
+
+
+def describe_hearing_change(old: EntryUnit, new: EntryUnit) -> tuple[str, str, list[str]]:
+    """Plain-language caption for a matched pair that differs.
+
+    Returns (headline, detail, bullets) for the UI — help the user *see* the delta.
+    """
+    label = _entry_label(new) or _entry_label(old)
+    party = _party_hint(new) or _party_hint(old)
+    who = f"{label}" + (f" · {party}" if party else "")
+
+    bullets: list[str] = []
+    # Field-level
+    for key, nice in (
+        ("Comment", "Comment"),
+        ("Matter", "Matter"),
+        ("Moving", "Moving"),
+        ("Trustee", "Trustee"),
+    ):
+        a, b = _field_line(old.text, key), _field_line(new.text, key)
+        if a is None and b is None:
+            continue
+        if (a or "") != (b or ""):
+            if a and b:
+                bullets.append(f"{nice}: “{a[:80]}” → “{b[:80]}”")
+            elif b and not a:
+                bullets.append(f"{nice} added: “{b[:90]}”")
+            else:
+                bullets.append(f"{nice} removed: “{(a or '')[:90]}”")
+
+    old_s, new_s = _has_stricken(old.text), _has_stricken(new.text)
+    if old_s != new_s:
+        if new_s and not old_s:
+            bullets.append("Marked stricken on updated calendar")
+        elif old_s and not new_s:
+            bullets.append("Stricken marking cleared on updated calendar")
+        else:
+            bullets.append("Stricken / reschedule wording changed")
+
+    # Time slot shift
+    ot = [L.text.strip() for L in old.lines if _is_time_line(L.text)]
+    nt = [L.text.strip() for L in new.lines if _is_time_line(L.text)]
+    if ot and nt and ot[0].casefold() != nt[0].casefold():
+        bullets.append(f"Time: {ot[0]} → {nt[0]}")
+
+    if not bullets:
+        # Generic line-level diff
+        from diffmind.util.diff_snip import compact_text_diff
+
+        hunks = compact_text_diff(old.text, new.text, max_hunks=3, max_chars_per_side=120)
+        for h in hunks:
+            if h.kind == "changed" and h.before and h.after:
+                bullets.append(f"Text: “{h.before[:70]}” → “{h.after[:70]}”")
+            elif h.kind == "added" and h.after:
+                bullets.append(f"Added text: “{h.after[:90]}”")
+            elif h.kind == "removed" and h.before:
+                bullets.append(f"Removed text: “{h.before[:90]}”")
+
+    if not bullets:
+        bullets.append("Wording or layout of this hearing differs")
+
+    # Headline prioritizes the most user-relevant signal
+    head_bit = bullets[0]
+    if head_bit.lower().startswith("comment"):
+        headline = f"Comment changed · {who}"
+    elif "stricken" in head_bit.lower():
+        headline = f"Stricken status · {who}"
+    elif head_bit.lower().startswith("time"):
+        headline = f"Time changed · {who}"
+    elif head_bit.lower().startswith("matter"):
+        headline = f"Matter changed · {who}"
+    else:
+        headline = f"Text changed · {who}"
+
+    detail = "; ".join(bullets[:4])
+    return headline, detail, bullets[:6]
 
 
 def _is_hearing_entry(e: EntryUnit) -> bool:
-    """True for docket/hearing blocks; false for headers/footers/noise."""
-    if _NOISE.search(e.text) and not e.cases:
+    """True for docket/hearing content units (never template/structure)."""
+    if e.role not in (PageRole.CONTENT, PageRole.UNKNOWN):
         return False
     if e.cases:
         return True
@@ -343,16 +644,43 @@ def _bbox_ok(bb: tuple[float, float, float, float], max_h: float = 280.0) -> boo
     return (bb[3] - bb[1]) <= max_h and (bb[2] - bb[0]) > 5
 
 
+def _one_neighbor_context(
+    entry: EntryUnit,
+    all_entries: list[EntryUnit],
+    *,
+    max_h: float = 90.0,
+) -> list[Highlight]:
+    """At most one neighbor for orientation — keeps crops tight."""
+    prev, nxt = _neighbors(entry, all_entries)
+    # Prefer the closer neighbor by vertical gap
+    candidates: list[EntryUnit] = []
+    if prev and _bbox_ok(prev.bbox, max_h):
+        candidates.append(prev)
+    if nxt and _bbox_ok(nxt.bbox, max_h):
+        candidates.append(nxt)
+    if not candidates:
+        return []
+    if len(candidates) == 1:
+        pick = candidates[0]
+    else:
+        d_prev = abs(entry.bbox[1] - prev.bbox[3]) if prev else 1e9
+        d_nxt = abs(nxt.bbox[1] - entry.bbox[3]) if nxt else 1e9
+        pick = prev if d_prev <= d_nxt else nxt
+    return [Highlight(page=pick.page, bbox=pick.bbox, kind="context", label="")]
+
+
 @dataclass
 class ChangeScene:
     scene_id: str
     kind: str  # added | removed | changed
     label: str
     callout: str
-    old_page: int | None
-    new_page: int | None
-    old_highlights: list[Highlight]
-    new_highlights: list[Highlight]
+    detail: str = ""
+    bullets: list[str] = field(default_factory=list)
+    old_page: int | None = None
+    new_page: int | None = None
+    old_highlights: list[Highlight] = field(default_factory=list)
+    new_highlights: list[Highlight] = field(default_factory=list)
 
 
 def build_scenes(
@@ -375,29 +703,32 @@ def build_scenes(
             continue
         if not (_is_hearing_entry(o) or _is_hearing_entry(n_ent)):
             continue
+        # Same text after normalize? skip (fingerprint path already covers most)
+        if normalize_text(o.text) == normalize_text(n_ent.text):
+            stats["unchanged"] += 1
+            continue
         stats["changed"] += 1
 
         label = _entry_label(n_ent) or _entry_label(o)
+        headline, detail, bullets = describe_hearing_change(o, n_ent)
         sid = f"sc{n}"
         n += 1
-        prev_o, next_o = _neighbors(o, old_entries)
-        prev_n, next_n = _neighbors(n_ent, new_entries)
+        # Tight: primary highlight + at most one neighbor each side
         old_hl = [Highlight(page=o.page, bbox=o.bbox, kind="changed", label=label)]
         new_hl = [Highlight(page=n_ent.page, bbox=n_ent.bbox, kind="changed", label=label)]
-        for nb in (prev_o, next_o):
-            if nb and _bbox_ok(nb.bbox, 160):
-                old_hl.append(Highlight(page=nb.page, bbox=nb.bbox, kind="context", label=""))
-                stats["context"] += 1
-        for nb in (prev_n, next_n):
-            if nb and _bbox_ok(nb.bbox, 160):
-                new_hl.append(Highlight(page=nb.page, bbox=nb.bbox, kind="context", label=""))
-                stats["context"] += 1
+        old_ctx = _one_neighbor_context(o, old_entries)
+        new_ctx = _one_neighbor_context(n_ent, new_entries)
+        old_hl.extend(old_ctx)
+        new_hl.extend(new_ctx)
+        stats["context"] += len(old_ctx) + len(new_ctx)
         scenes.append(
             ChangeScene(
                 scene_id=sid,
                 kind="changed",
                 label=label,
-                callout=f"Changed · {label}",
+                callout=headline,
+                detail=detail,
+                bullets=bullets,
                 old_page=o.page,
                 new_page=n_ent.page,
                 old_highlights=old_hl,
@@ -408,21 +739,22 @@ def build_scenes(
     for o in un_old:
         if not _bbox_ok(o.bbox) or not _is_hearing_entry(o):
             continue
+        pc = _primary_case(o.text)
+        if pc and any(pc in n.cases for n in new_entries):
+            continue  # false remove — docket still present on new
         stats["removed"] += 1
         label = _entry_label(o)
+        party = _party_hint(o)
+        who = f"{label}" + (f" · {party}" if party else "")
 
         sid = f"sc{n}"
         n += 1
         prev_o, next_o = _neighbors(o, old_entries)
-        # Map neighbors onto NEW document so user sees where the gap is
         prev_n = _find_match_for(prev_o, new_entries) if prev_o else None
         next_n = _find_match_for(next_o, new_entries) if next_o else None
         old_hl = [Highlight(page=o.page, bbox=o.bbox, kind="removed", label=label)]
-        for nb in (prev_o, next_o):
-            if nb and _bbox_ok(nb.bbox, 160):
-                old_hl.append(Highlight(page=nb.page, bbox=nb.bbox, kind="context", label=""))
+        old_hl.extend(_one_neighbor_context(o, old_entries))
         new_hl: list[Highlight] = []
-        # page for gap: prefer matched neighbor page
         gap_page = (prev_n or next_n or o).page if (prev_n or next_n) else o.page
         if prev_n or next_n:
             band = _insertion_band(prev_n, next_n, page_rect, fallback=prev_n or next_n)
@@ -431,17 +763,19 @@ def build_scenes(
                     page=gap_page,
                     bbox=band,
                     kind="removed_here",
-                    label=f"REMOVED → was {label}",
+                    label=f"Was here · {label}",
                 )
             )
-            for nb in (prev_n, next_n):
-                if nb and _bbox_ok(nb.bbox, 160):
-                    new_hl.append(Highlight(page=nb.page, bbox=nb.bbox, kind="context", label=""))
+            # Single context neighbor on the gap side
+            ctx_src = next_n or prev_n
+            if ctx_src and _bbox_ok(ctx_src.bbox, 90):
+                new_hl.append(
+                    Highlight(page=ctx_src.page, bbox=ctx_src.bbox, kind="context", label="")
+                )
         else:
-            # still show something on new: same page region as callout
             band = _insertion_band(None, None, page_rect, fallback=o)
             new_hl.append(
-                Highlight(page=o.page, bbox=band, kind="removed_here", label=f"REMOVED → was {label}")
+                Highlight(page=o.page, bbox=band, kind="removed_here", label=f"Was here · {label}")
             )
 
         scenes.append(
@@ -449,7 +783,9 @@ def build_scenes(
                 scene_id=sid,
                 kind="removed",
                 label=label,
-                callout=f"Removed from calendar · {label}",
+                callout=f"Removed · {who}",
+                detail="Present on previous calendar; not on updated calendar",
+                bullets=["Hearing no longer appears on the updated calendar"],
                 old_page=o.page,
                 new_page=gap_page,
                 old_highlights=old_hl,
@@ -460,8 +796,13 @@ def build_scenes(
     for n_ent in un_new:
         if not _bbox_ok(n_ent.bbox) or not _is_hearing_entry(n_ent):
             continue
+        pc = _primary_case(n_ent.text)
+        if pc and any(pc in o.cases for o in old_entries):
+            continue
         stats["added"] += 1
         label = _entry_label(n_ent)
+        party = _party_hint(n_ent)
+        who = f"{label}" + (f" · {party}" if party else "")
 
         sid = f"sc{n}"
         n += 1
@@ -469,11 +810,16 @@ def build_scenes(
         prev_o = _find_match_for(prev_n, old_entries) if prev_n else None
         next_o = _find_match_for(next_n, old_entries) if next_n else None
         new_hl = [Highlight(page=n_ent.page, bbox=n_ent.bbox, kind="added", label=label)]
-        for nb in (prev_n, next_n):
-            if nb and _bbox_ok(nb.bbox, 160):
-                new_hl.append(Highlight(page=nb.page, bbox=nb.bbox, kind="context", label=""))
-        old_hl = []
+        new_hl.extend(_one_neighbor_context(n_ent, new_entries))
+        old_hl: list[Highlight] = []
         gap_page = (prev_o or next_o or n_ent).page if (prev_o or next_o) else n_ent.page
+        if prev_o and next_o and prev_o.page != next_o.page:
+            if abs(prev_o.page - n_ent.page) <= abs(next_o.page - n_ent.page):
+                next_o = None
+            else:
+                prev_o = None
+            gap_page = (prev_o or next_o or n_ent).page
+
         if prev_o or next_o:
             band = _insertion_band(prev_o, next_o, page_rect, fallback=prev_o or next_o)
             old_hl.append(
@@ -481,12 +827,14 @@ def build_scenes(
                     page=gap_page,
                     bbox=band,
                     kind="insert_here",
-                    label=f"NEW → {label} inserts here",
+                    label=f"Inserts here · {label}",
                 )
             )
-            for nb in (prev_o, next_o):
-                if nb and _bbox_ok(nb.bbox, 160):
-                    old_hl.append(Highlight(page=nb.page, bbox=nb.bbox, kind="context", label=""))
+            ctx_src = next_o or prev_o
+            if ctx_src and _bbox_ok(ctx_src.bbox, 90):
+                old_hl.append(
+                    Highlight(page=ctx_src.page, bbox=ctx_src.bbox, kind="context", label="")
+                )
         else:
             band = _insertion_band(None, None, page_rect, fallback=n_ent)
             old_hl.append(
@@ -494,7 +842,7 @@ def build_scenes(
                     page=n_ent.page,
                     bbox=band,
                     kind="insert_here",
-                    label=f"NEW → {label} inserts here",
+                    label=f"Inserts here · {label}",
                 )
             )
 
@@ -503,7 +851,9 @@ def build_scenes(
                 scene_id=sid,
                 kind="added",
                 label=label,
-                callout=f"Added to calendar · {label}",
+                callout=f"Added · {who}",
+                detail="New on updated calendar; insert mark on previous",
+                bullets=["Hearing appears on the updated calendar only"],
                 old_page=gap_page,
                 new_page=n_ent.page,
                 old_highlights=old_hl,
@@ -511,6 +861,16 @@ def build_scenes(
             )
         )
 
+    # User-facing order: removals, additions, text changes; then page
+    kind_order = {"removed": 0, "added": 1, "changed": 2}
+    scenes.sort(
+        key=lambda s: (
+            kind_order.get(s.kind, 9),
+            s.old_page if s.old_page is not None else 999,
+            s.new_page if s.new_page is not None else 999,
+            s.label,
+        )
+    )
     return scenes, stats
 
 
@@ -589,21 +949,54 @@ def _draw_highlights(page: fitz.Page, highlights: list[Highlight]) -> None:
         )
 
 
-def _clip_for(page: fitz.Page, highlights: list[Highlight], *, pad: float = 44.0) -> fitz.Rect:
+def _content_band(page: fitz.Page) -> fitz.Rect:
+    """Page rectangle with header/footer chrome bands trimmed off."""
+    r = page.rect
+    h = float(r.height) or 1.0
+    top = r.y0 + h * _HEADER_ZONE
+    bot = r.y1 - h * _FOOTER_ZONE
+    if bot <= top + 40:
+        return r
+    return fitz.Rect(r.x0, top, r.x1, bot)
+
+
+def _clip_for(page: fitz.Page, highlights: list[Highlight], *, pad: float = 28.0) -> fitz.Rect:
+    """Crop tight around the change, clamped to the content band (not page template)."""
+    band = _content_band(page)
     if not highlights:
-        return page.rect
-    boxes = [h.bbox for h in highlights if (h.bbox[3] - h.bbox[1]) < 200 or h.kind != "context"]
-    if not boxes:
-        boxes = [h.bbox for h in highlights]
+        return band
+    # Prefer primary change/insert boxes; context only if it doesn't explode the crop
+    primary = [
+        h.bbox
+        for h in highlights
+        if h.kind in ("changed", "added", "removed", "insert_here", "removed_here")
+    ]
+    context = [h.bbox for h in highlights if h.kind == "context"]
+    boxes = primary or [h.bbox for h in highlights]
     x0, y0, x1, y1 = _union_bbox(boxes)
-    r = fitz.Rect(x0 - pad, y0 - pad, x1 + pad, y1 + pad) & page.rect
-    # keep clip reasonable
-    if r.get_area() > page.rect.get_area() * 0.5:
-        primary = [h.bbox for h in highlights if h.kind not in ("context",)]
-        if primary:
-            x0, y0, x1, y1 = _union_bbox(primary)
-            r = fitz.Rect(x0 - pad, y0 - pad * 1.2, x1 + pad, y1 + pad * 1.2) & page.rect
-    return r
+    # Optionally include one nearby context if still small
+    if context:
+        cx0, cy0, cx1, cy1 = _union_bbox(context)
+        trial = _union_bbox([(x0, y0, x1, y1), (cx0, cy0, cx1, cy1)])
+        if (trial[3] - trial[1]) <= 200:
+            x0, y0, x1, y1 = trial
+    y0 = max(y0, band.y0)
+    y1 = min(y1, band.y1)
+    if y1 <= y0:
+        y0, y1 = band.y0, min(band.y1, band.y0 + 120)
+    r = fitz.Rect(x0 - pad, y0 - pad, x1 + pad, y1 + pad) & band
+    # Hard cap: never more than ~35% of page height
+    max_h = page.rect.height * 0.35
+    if r.height > max_h and primary:
+        x0, y0, x1, y1 = _union_bbox(primary)
+        y0 = max(y0, band.y0)
+        y1 = min(y1, band.y1)
+        r = fitz.Rect(x0 - pad, y0 - pad, x1 + pad, y1 + pad) & band
+    if r.y1 > band.y1:
+        r = fitz.Rect(r.x0, r.y0, r.x1, band.y1)
+    if r.y0 < band.y0:
+        r = fitz.Rect(r.x0, band.y0, r.x1, r.y1)
+    return r if r.get_area() > 100 else band
 
 
 def render_scene_side(
@@ -646,8 +1039,9 @@ def build_visual_diff(
     out_dir.mkdir(parents=True, exist_ok=True)
     compare_id = out_dir.name or uuid.uuid4().hex[:12]
 
-    old_lines = extract_lines(old_pdf, max_pages=max_pages)
-    new_lines = extract_lines(new_pdf, max_pages=max_pages)
+    # Full layered extract (template kept for meta, not for entry clustering)
+    old_lines = extract_lines(old_pdf, max_pages=max_pages, content_only=False)
+    new_lines = extract_lines(new_pdf, max_pages=max_pages, content_only=False)
 
     page_h = 792.0
     page_rect = None
@@ -661,6 +1055,12 @@ def build_visual_diff(
     except Exception:
         pass
 
+    old_snap = build_layer_snapshot(old_lines, page_height=page_h)
+    new_snap = build_layer_snapshot(new_lines, page_height=page_h)
+    layer_diff: LayerDiff = diff_layers(old_snap, new_snap)
+    layers_dict = layer_diff.to_dict()
+
+    # Content-only clustering → hearing scenes
     old_entries = cluster_entries(old_lines, page_height=page_h)
     new_entries = cluster_entries(new_lines, page_height=page_h)
     scenes, stats = build_scenes(old_entries, new_entries, page_rect=page_rect)
@@ -718,6 +1118,9 @@ def build_visual_diff(
                 "kind": sc.kind,
                 "label": sc.label,
                 "callout": sc.callout,
+                "detail": sc.detail,
+                "bullets": sc.bullets,
+                "layer": "content",
                 "old_page": (sc.old_page + 1) if sc.old_page is not None else None,
                 "new_page": (sc.new_page + 1) if sc.new_page is not None else None,
                 "old_url": f"{sc.scene_id}_old.png" if old_path.is_file() else None,
@@ -725,42 +1128,46 @@ def build_visual_diff(
             }
         )
 
-    bits = []
+    # Human summary: lead with what the user needs to act on
+    parts: list[str] = []
     if stats["removed"]:
-        bits.append(f"{stats['removed']} removed")
+        parts.append(f"{stats['removed']} removed")
     if stats["added"]:
-        bits.append(f"{stats['added']} added")
+        parts.append(f"{stats['added']} added")
     if stats["changed"]:
-        bits.append(f"{stats['changed']} changed")
+        parts.append(f"{stats['changed']} text change{'s' if stats['changed'] != 1 else ''}")
+    if not parts:
+        summary = "No hearing changes to review"
+    else:
+        summary = " · ".join(parts) + " to review"
     if stats["unchanged"]:
-        bits.append(f"{stats['unchanged']} unchanged")
-    summary = "Calendar entry diff: " + (", ".join(bits) if bits else "no entry-level changes")
+        summary += f" ({stats['unchanged']} hearings unchanged)"
+    if layer_diff.template_only_delta:
+        summary += " · print chrome differs (ignored on cards)"
+    elif layer_diff.template_changed:
+        summary += " · print chrome also differs (ignored on cards)"
 
-    (out_dir / "manifest.json").write_text(
-        json.dumps(
+    manifest = {
+        "compare_id": compare_id,
+        "summary": summary,
+        "stats": stats,
+        "layers": layers_dict,
+        "scenes": scene_meta,
+        "pages": [
             {
-                "compare_id": compare_id,
-                "summary": summary,
-                "stats": stats,
-                "scenes": scene_meta,
-                "pages": [
-                    {
-                        "page": p.page,
-                        "side": p.side,
-                        "file": Path(p.path).name,
-                        "kind_counts": p.kind_counts,
-                        "scene_id": p.scene_id,
-                        "scene_kind": p.scene_kind,
-                        "callout": p.callout,
-                        "labels": p.labels,
-                    }
-                    for p in pages
-                ],
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
+                "page": p.page,
+                "side": p.side,
+                "file": Path(p.path).name,
+                "kind_counts": p.kind_counts,
+                "scene_id": p.scene_id,
+                "scene_kind": p.scene_kind,
+                "callout": p.callout,
+                "labels": p.labels,
+            }
+            for p in pages
+        ],
+    }
+    (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
     return VisualDiffResult(
         compare_id=compare_id,
@@ -768,4 +1175,5 @@ def build_visual_diff(
         summary=summary,
         entry_stats=stats,
         scenes=scene_meta,
+        layers=layers_dict,
     )

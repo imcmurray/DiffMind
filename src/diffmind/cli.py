@@ -512,6 +512,190 @@ def serve(
     )
 
 
+@app.command()
+def candidates(
+    paths: list[Path] = typer.Argument(
+        ...,
+        help="Resume files and/or directories (PDF, DOCX, TXT, MD)",
+    ),
+    out: Path = typer.Option(
+        Path("./candidate-corpus"),
+        "--out",
+        "-o",
+        help="Output directory for corpus artifacts",
+    ),
+    recursive: bool = typer.Option(True, "--recursive/--no-recursive", help="Scan subdirs"),
+    vacancy: Optional[Path] = typer.Option(
+        None,
+        "--vacancy",
+        "-V",
+        help="Vacancy announcement / job posting (PDF, DOCX, TXT, MD) — enables scoring",
+    ),
+    job: Optional[Path] = typer.Option(
+        None,
+        "--job",
+        help="Alias for --vacancy (job description file)",
+    ),
+    job_text: Optional[str] = typer.Option(
+        None,
+        "--job-text",
+        help="Inline vacancy / job description text (enables scoring)",
+    ),
+    include_raw: bool = typer.Option(
+        False,
+        "--include-raw",
+        help="Include raw resume excerpts in llm_pack.md (larger)",
+    ),
+    formats: str = typer.Option(
+        "json,md,llm,rankings",
+        "--formats",
+        help="Comma-separated: json, md, llm, rankings",
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Print corpus JSON to stdout"),
+    max_pages: int = typer.Option(20, "--max-pages", help="Max PDF pages per resume/vacancy"),
+) -> None:
+    """Normalize resumes into an LLM-ready corpus; optionally rate against a vacancy.
+
+    Examples:
+      diffmind candidates ./resumes/ -o ./corpus
+      diffmind candidates ./resumes/ --vacancy ./announcement.pdf -o ./corpus
+      diffmind candidates a.pdf b.docx --job-text "Senior Python engineer, 5+ years, AWS"
+    """
+    from diffmind.candidates.pipeline import build_and_export
+    from diffmind.sources.base import SourceError
+
+    if not paths:
+        err_console.print("[red]Provide at least one file or directory.[/]")
+        raise typer.Exit(1)
+
+    fmt_set = {f.strip().lower() for f in formats.split(",") if f.strip()}
+    allowed = {"json", "md", "llm", "rankings"}
+    bad = fmt_set - allowed
+    if bad:
+        err_console.print(
+            f"[red]Unknown formats:[/] {', '.join(sorted(bad))} (use json,md,llm,rankings)"
+        )
+        raise typer.Exit(1)
+    if not fmt_set:
+        fmt_set = allowed
+
+    vacancy_path = vacancy or job
+    if vacancy_path is not None:
+        vp = Path(vacancy_path).expanduser()
+        if not vp.is_file():
+            err_console.print(f"[red]Vacancy file not found:[/] {vp}")
+            raise typer.Exit(1)
+        vacancy_path = vp
+
+    try:
+        corpus, written = build_and_export(
+            list(paths),
+            out,
+            recursive=recursive,
+            max_pages=max_pages,
+            include_raw_in_llm_pack=include_raw,
+            vacancy_path=vacancy_path,
+            vacancy_text=job_text,
+            job_context=job_text,
+            formats=fmt_set,
+        )
+    except SourceError as e:
+        err_console.print(f"[red]{e}[/]")
+        raise typer.Exit(1) from e
+
+    if as_json:
+        print(corpus.model_dump_json(indent=2))
+        return
+
+    console.print(
+        f"[green]Candidate corpus[/] [cyan]{corpus.corpus_id}[/]  "
+        f"ok={corpus.candidate_count}  failed={corpus.failed_count}"
+        + (f"  rated={len(corpus.ratings)}" if corpus.ratings else "")
+    )
+    if corpus.vacancy is not None:
+        v = corpus.vacancy
+        console.print(
+            f"  [bold]Vacancy:[/] {v.title or '(untitled)'}  "
+            f"skills={len(v.required_skills)}  "
+            f"years={v.required_years if v.required_years is not None else '—'}"
+        )
+    if corpus.notes:
+        for n in corpus.notes:
+            console.print(f"  [yellow]note:[/] {n}")
+
+    if corpus.ratings:
+        table = Table(title="Rankings (offline)")
+        table.add_column("#", style="dim")
+        table.add_column("Score")
+        table.add_column("Band")
+        table.add_column("Name")
+        table.add_column("Matched")
+        table.add_column("Missing")
+        table.add_column("Source")
+        for r in corpus.ratings:
+            score_style = (
+                "green"
+                if r.overall_score >= 80
+                else "yellow"
+                if r.overall_score >= 60
+                else "white"
+                if r.overall_score >= 40
+                else "red"
+            )
+            table.add_row(
+                str(r.rank),
+                f"[{score_style}]{r.overall_score:.0f}[/]",
+                r.band,
+                r.full_name or "—",
+                ", ".join(r.required_skills_matched[:4]) or "—",
+                ", ".join(r.required_skills_missing[:4]) or "—",
+                r.source_name,
+            )
+        console.print(table)
+        # Show top rationale
+        top = corpus.ratings[0]
+        console.print(f"\n[bold]Top pick:[/] {top.full_name or top.candidate_id}")
+        console.print(f"  {top.rationale}")
+    else:
+        table = Table(title="Candidates")
+        table.add_column("#", style="dim")
+        table.add_column("Name")
+        table.add_column("Headline")
+        table.add_column("Skills")
+        table.add_column("Conf")
+        table.add_column("Source")
+        for i, c in enumerate(corpus.candidates, 1):
+            table.add_row(
+                str(i),
+                c.full_name or "—",
+                (c.headline or "—")[:40],
+                ", ".join(c.skills[:5]) or "—",
+                f"{c.confidence:.2f}",
+                c.source_name,
+            )
+        if corpus.candidates:
+            console.print(table)
+
+    if corpus.failed:
+        console.print("\n[red]Failed:[/]")
+        for f in corpus.failed:
+            console.print(f"  • {f.source_path}: {f.error}")
+
+    console.print("\n[bold]Wrote[/]")
+    for kind, path in written.items():
+        console.print(f"  {kind:14} {path}")
+    if corpus.ratings and "llm" in written:
+        console.print(
+            "\n[dim]Already ranked offline. Optional next step: feed llm_pack.md to an LLM to[/]\n"
+            "  [cyan]validate the shortlist, write interview questions, or panel-ready writeups.[/]"
+        )
+    elif "llm" in written:
+        console.print(
+            "\n[dim]Tip: pass [cyan]--vacancy announcement.pdf[/] to score candidates now.[/]\n"
+            "  Or feed llm_pack.md to an LLM with a ranking prompt."
+        )
+
+
 @app.command("session-serve")
 def session_serve(
     store: Optional[Path] = typer.Option(None, "--store"),

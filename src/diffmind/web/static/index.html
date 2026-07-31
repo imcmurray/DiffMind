@@ -13,7 +13,7 @@
       <div class="logo">Δ</div>
       <div>
         <h1>DiffMind</h1>
-        <p class="tag">Local-first semantic PDF memory &amp; comparison</p>
+        <p class="tag">Local-first document comparison — visual crops first, other review modes available</p>
       </div>
     </div>
     <div class="header-actions">
@@ -25,7 +25,7 @@
   <main class="layout">
     <section class="panel">
       <h2>1. Ingest PDF</h2>
-      <p class="hint">Create a memory from a text PDF. Future compares reuse this memory — no re-read of the old file.</p>
+      <p class="hint">Optional: store a baseline memory for later compares. Or skip and upload two PDFs below.</p>
       <form id="form-ingest" class="stack">
         <label class="drop" id="drop-ingest">
           <input type="file" id="file-ingest" accept=".pdf,application/pdf" hidden />
@@ -40,27 +40,34 @@
 
     <section class="panel">
       <h2>2. Compare</h2>
-      <p class="hint">Pick the older memory, then either another stored memory or a new PDF.</p>
+      <p class="hint">Upload two PDFs, or use stored memories. Then choose how to view the differences.</p>
       <form id="form-compare" class="stack">
+        <div class="dual-upload">
+          <label class="drop" id="drop-old">
+            <input type="file" id="file-old" accept=".pdf,application/pdf" hidden />
+            <span class="drop-title">Previous PDF</span>
+            <span class="drop-name" id="name-old">Drop or click</span>
+          </label>
+          <label class="drop" id="drop-compare">
+            <input type="file" id="file-compare" accept=".pdf,application/pdf" hidden />
+            <span class="drop-title">Updated PDF</span>
+            <span class="drop-name" id="name-compare">Drop or click</span>
+          </label>
+        </div>
+        <div class="or-divider">or use stored memories</div>
         <label>
           Old memory (baseline)
-          <select id="old-memory" required>
+          <select id="old-memory">
             <option value="">— select memory —</option>
           </select>
         </label>
         <label>
-          New memory (optional — use a stored version)
+          New memory (optional)
           <select id="new-memory">
-            <option value="">— or upload a PDF below —</option>
+            <option value="">— or use Updated PDF above —</option>
           </select>
         </label>
-        <div class="or-divider">or new PDF file</div>
-        <label class="drop" id="drop-compare">
-          <input type="file" id="file-compare" accept=".pdf,application/pdf" hidden />
-          <span class="drop-title">Drop new PDF or click</span>
-          <span class="drop-name" id="name-compare">No file selected</span>
-        </label>
-        <input type="text" id="title-compare" placeholder="Optional title for new PDF (upload only)" />
+        <input type="text" id="title-compare" placeholder="Optional title for new PDF" />
         <label class="check">
           <input type="checkbox" id="force" checked /> Force compare (ignore identity warning)
         </label>
@@ -79,9 +86,9 @@
     </section>
 
     <section class="panel report-panel wide">
-      <h2>Change report</h2>
+      <h2>Review the differences</h2>
       <div id="report" class="report empty">
-        <p class="hint">Run the demo or compare two versions to see results here.</p>
+        <p class="hint">Compare two PDFs (or run the demo). <strong>Visual</strong> shows highlighted image crops of each change. Brief / Tour / Sameless remain optional.</p>
       </div>
     </section>
   </main>
