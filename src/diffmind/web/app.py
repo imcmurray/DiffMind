@@ -147,8 +147,10 @@ def create_app(store: Path | None = None) -> FastAPI:
         cache_dir = app.state.store_home / "page_cache" / memory_id
         cache_dir.mkdir(parents=True, exist_ok=True)
         zkey = f"{zoom:.1f}".replace(".", "_")
+        # v3 = soft fill + left bar only (no on-image "change highlighted" label)
+        hl_style = "v3"
         if q_key:
-            qh = hashlib.sha1(f"{q_key}|{do_crop}|{kind}".encode()).hexdigest()[:12]
+            qh = hashlib.sha1(f"{q_key}|{do_crop}|{kind}|{hl_style}".encode()).hexdigest()[:12]
             cache_path = cache_dir / f"p{page_num}_z{zkey}_h{qh}.png"
         else:
             cache_path = cache_dir / f"p{page_num}_z{zkey}.png"
@@ -156,11 +158,35 @@ def create_app(store: Path | None = None) -> FastAPI:
             return FileResponse(cache_path, media_type="image/png")
 
         colors = {
-            "added": (0.15, 0.85, 0.45),
-            "removed": (1.0, 0.25, 0.25),
-            "changed": (1.0, 0.75, 0.12),
+            "added": (0.12, 0.72, 0.42),
+            "removed": (0.92, 0.28, 0.28),
+            "changed": (0.95, 0.72, 0.08),
         }
-        stroke = colors[kind]
+        accent = colors[kind]
+
+        def _merge_hit_rects(rects: list[fitz.Rect], *, y_gap: float = 6.0) -> list[fitz.Rect]:
+            """Merge nearby line hits into clean blocks (no stacked overlapping boxes)."""
+            if not rects:
+                return []
+            ordered = sorted(rects, key=lambda r: (r.y0, r.x0))
+            groups: list[list[fitz.Rect]] = [[ordered[0]]]
+            for r in ordered[1:]:
+                prev = groups[-1][-1]
+                # Same vertical band or immediately below → same highlight block
+                if r.y0 <= prev.y1 + y_gap:
+                    groups[-1].append(r)
+                else:
+                    groups.append([r])
+            merged: list[fitz.Rect] = []
+            for g in groups:
+                u = fitz.Rect(g[0])
+                for r in g[1:]:
+                    u |= r
+                # Generous pad so highlight sits under text, not cutting mid-glyph
+                pad_x, pad_y = 5.0, 3.5
+                u = fitz.Rect(u.x0 - pad_x, u.y0 - pad_y, u.x1 + pad_x, u.y1 + pad_y)
+                merged.append(u)
+            return merged
 
         try:
             doc = fitz.open(pdf)
@@ -174,87 +200,101 @@ def create_app(store: Path | None = None) -> FastAPI:
             page = doc[page_num - 1]
             hit_rects: list[fitz.Rect] = []
             if q_key:
-                # Try longest useful fragments first (full → first line → token window)
-                candidates = [q_key]
-                first_line = q_key.split("\n")[0].strip()
-                if first_line and first_line != q_key:
-                    candidates.append(first_line)
-                # Significant token windows (≥4 chars), join 3–6 tokens
-                tokens = [t for t in __import__("re").findall(r"[A-Za-z0-9$%./:\-]+", q_key) if len(t) >= 3]
-                for n in (6, 4, 3):
-                    if len(tokens) >= n:
-                        candidates.append(" ".join(tokens[:n]))
-                        if len(tokens) > n + 2:
-                            candidates.append(" ".join(tokens[2 : 2 + n]))
-                seen_q: set[str] = set()
-                for cand in candidates:
-                    c = cand.strip()
-                    if len(c) < 4 or c.casefold() in seen_q:
+                # Prefer multi-line: search each non-empty line, then fall back to fragments
+                line_hits: list[fitz.Rect] = []
+                for line in q_key.splitlines():
+                    line = line.strip()
+                    if len(line) < 4:
                         continue
-                    seen_q.add(c.casefold())
                     try:
-                        found = page.search_for(c, quads=False) or []
+                        found = page.search_for(line, quads=False) or []
                     except Exception:
                         found = []
-                    if found:
-                        hit_rects = [fitz.Rect(r) for r in found[:6]]
-                        break
+                    line_hits.extend(fitz.Rect(r) for r in found[:4])
+                if line_hits:
+                    hit_rects = line_hits[:12]
+                else:
+                    candidates = [q_key]
+                    first_line = q_key.split("\n")[0].strip()
+                    if first_line and first_line != q_key:
+                        candidates.append(first_line)
+                    tokens = [
+                        t
+                        for t in __import__("re").findall(r"[A-Za-z0-9$%./:\-]+", q_key)
+                        if len(t) >= 3
+                    ]
+                    for n in (6, 4, 3):
+                        if len(tokens) >= n:
+                            candidates.append(" ".join(tokens[:n]))
+                            if len(tokens) > n + 2:
+                                candidates.append(" ".join(tokens[2 : 2 + n]))
+                    seen_q: set[str] = set()
+                    for cand in candidates:
+                        c = cand.strip()
+                        if len(c) < 4 or c.casefold() in seen_q:
+                            continue
+                        seen_q.add(c.casefold())
+                        try:
+                            found = page.search_for(c, quads=False) or []
+                        except Exception:
+                            found = []
+                        if found:
+                            hit_rects = [fitz.Rect(r) for r in found[:8]]
+                            break
 
-            # Draw on a temp copy so we don't mutate cached pure pages incorrectly
+            merged = _merge_hit_rects(hit_rects)
+
+            # Draw on a temp copy so we don't mutate the source PDF
             tmp = fitz.open()
             tmp_page = tmp.new_page(width=page.rect.width, height=page.rect.height)
             tmp_page.show_pdf_page(tmp_page.rect, doc, page_num - 1)
-            if hit_rects:
+            if merged:
                 shape = tmp_page.new_shape()
-                for r in hit_rects:
-                    rr = fitz.Rect(r)
-                    rr = rr + (-3, -2, 3, 2)
+                for rr in merged:
+                    # Soft marker fill only — no stroke through text
                     shape.draw_rect(rr)
                     shape.finish(
-                        color=stroke,
-                        fill=stroke,
-                        fill_opacity=0.22,
-                        width=2.2,
-                        stroke_opacity=0.95,
+                        color=None,
+                        fill=accent,
+                        fill_opacity=0.28,
+                        width=0,
+                        stroke_opacity=0,
                     )
+                    # Left accent bar outside the text (doesn't cut glyphs)
+                    bar = fitz.Rect(
+                        max(page.rect.x0 + 1, rr.x0 - 7),
+                        rr.y0,
+                        max(page.rect.x0 + 4, rr.x0 - 3),
+                        rr.y1,
+                    )
+                    if bar.width > 0.5 and bar.height > 2:
+                        shape.draw_rect(bar)
+                        shape.finish(
+                            color=None,
+                            fill=accent,
+                            fill_opacity=0.85,
+                            width=0,
+                            stroke_opacity=0,
+                        )
                 shape.commit()
-                # Label so user knows what the box means
-                top = min(r.y0 for r in hit_rects)
-                label_rect = fitz.Rect(
-                    page.rect.x0 + 8,
-                    max(page.rect.y0 + 4, top - 16),
-                    page.rect.x1 - 8,
-                    max(page.rect.y0 + 18, top - 2),
-                )
-                try:
-                    tmp_page.insert_textbox(
-                        label_rect,
-                        "LOOK HERE ↓  change is highlighted",
-                        fontsize=9,
-                        fontname="helv",
-                        color=stroke,
-                        align=fitz.TEXT_ALIGN_LEFT,
-                    )
-                except Exception:
-                    pass
+                # Accent bar + soft fill only — no on-image label text
 
             clip = page.rect
-            if do_crop and hit_rects:
-                u = hit_rects[0]
-                for r in hit_rects[1:]:
+            if do_crop and merged:
+                u = fitz.Rect(merged[0])
+                for r in merged[1:]:
                     u |= r
-                pad = 48
+                pad = 52
                 clip = fitz.Rect(
                     max(page.rect.x0, u.x0 - pad),
-                    max(page.rect.y0, u.y0 - pad * 1.2),
+                    max(page.rect.y0, u.y0 - pad * 1.25),
                     min(page.rect.x1, u.x1 + pad),
-                    min(page.rect.y1, u.y1 + pad * 1.2),
+                    min(page.rect.y1, u.y1 + pad * 1.15),
                 )
-                # Keep a readable minimum height
-                if clip.height < 80:
+                if clip.height < 90:
                     mid = (clip.y0 + clip.y1) / 2
-                    clip.y0 = max(page.rect.y0, mid - 40)
-                    clip.y1 = min(page.rect.y1, mid + 40)
+                    clip.y0 = max(page.rect.y0, mid - 45)
+                    clip.y1 = min(page.rect.y1, mid + 45)
 
             mat = fitz.Matrix(zoom, zoom)
             pix = tmp_page.get_pixmap(matrix=mat, clip=clip, alpha=False)

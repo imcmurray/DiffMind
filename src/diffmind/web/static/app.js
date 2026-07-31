@@ -391,17 +391,22 @@ function renderLensBar(views) {
 }
 
 function evidenceBtn(item) {
-  const hasPage = item.old_page || item.new_page;
+  const hasPage =
+    item.old_page ||
+    item.new_page ||
+    item.old_context_page ||
+    item.new_context_page;
   const hasText = item.before || item.after;
   const hasCrop = item.old_url || item.new_url;
   if (!hasPage && !hasText && !hasCrop) return "";
-  // Encode snippets in data attrs carefully (truncated)
   const b = (item.before || "").slice(0, 160).replace(/"/g, "'");
   const a = (item.after || "").slice(0, 160).replace(/"/g, "'");
   return `<button type="button" class="btn ghost sm evidence-btn"
     data-evidence-id="${escapeHtml(item.id || "")}"
     data-old-page="${item.old_page || ""}"
     data-new-page="${item.new_page || ""}"
+    data-old-context-page="${item.old_context_page || ""}"
+    data-new-context-page="${item.new_context_page || ""}"
     data-before="${escapeHtml(b)}"
     data-after="${escapeHtml(a)}"
     data-kind="${escapeHtml(item.kind || "changed")}"
@@ -410,15 +415,34 @@ function evidenceBtn(item) {
     data-title="${escapeHtml(item.title || item.claim || "")}">Show where</button>`;
 }
 
-function renderBaPair(before, after) {
+function renderBaPair(before, after, kind = "") {
+  let beforeHtml, afterHtml;
+  if (kind === "removed") {
+    beforeHtml = before
+      ? escapeHtml(before)
+      : '<span class="empty-mark">(no text captured)</span>';
+    afterHtml = '<span class="empty-mark">Removed from updated document</span>';
+  } else if (kind === "added") {
+    beforeHtml = '<span class="empty-mark">Not on previous document</span>';
+    afterHtml = after
+      ? escapeHtml(after)
+      : '<span class="empty-mark">(no text captured)</span>';
+  } else {
+    beforeHtml = before
+      ? escapeHtml(before)
+      : '<span class="empty-mark">(not present)</span>';
+    afterHtml = after
+      ? escapeHtml(after)
+      : '<span class="empty-mark">(not present)</span>';
+  }
   return `<div class="sbs-pair">
     <div class="sbs-pane before">
       <div class="sbs-pane-label">Before</div>
-      <pre class="sbs-text">${before ? escapeHtml(before) : '<span class="empty-mark">(not present)</span>'}</pre>
+      <pre class="sbs-text">${beforeHtml}</pre>
     </div>
     <div class="sbs-pane after">
       <div class="sbs-pane-label">After</div>
-      <pre class="sbs-text">${after ? escapeHtml(after) : '<span class="empty-mark">(not present)</span>'}</pre>
+      <pre class="sbs-text">${afterHtml}</pre>
     </div>
   </div>`;
 }
@@ -457,7 +481,7 @@ function renderBriefView(views) {
           ${evidenceBtn(it)}
         </div>
         <div class="brief-proof hidden" data-proof="${escapeHtml(it.id)}">
-          ${renderBaPair(it.before, it.after)}
+          ${renderBaPair(it.before, it.after, it.kind)}
         </div>
       </li>`;
     });
@@ -498,7 +522,7 @@ function renderTourView(views) {
       <h3 class="tour-headline">${escapeHtml(step.headline || step.title || "")}</h3>
       ${step.detail ? `<p class="tour-detail">${escapeHtml(step.detail)}</p>` : ""}
       ${step.why ? `<p class="brief-why">${escapeHtml(step.why)}</p>` : ""}
-      ${renderBaPair(step.before, step.after)}
+      ${renderBaPair(step.before, step.after, step.kind)}
       <div class="tour-actions">
         <button type="button" class="btn ghost" data-tour="back" ${tourIndex === 0 ? "disabled" : ""}>← Back</button>
         <button type="button" class="btn ghost" data-tour="skip">Skip</button>
@@ -546,7 +570,7 @@ function renderSamelessView(views) {
             ? `<div class="sameless-removed"><pre>${escapeHtml(b.before || "")}</pre></div>`
             : b.kind === "added"
               ? `<div class="sameless-added"><pre>${escapeHtml(b.after || "")}</pre></div>`
-              : renderBaPair(b.before, b.after)
+              : renderBaPair(b.before, b.after, b.kind)
         }
       </article>`;
   }
@@ -712,9 +736,13 @@ function openEvidence(views, opts = {}) {
     scene = scenes.find((s) => s.scene_id === opts.id || s.label === opts.id);
   }
   if (!scene && (opts.old_url || opts.new_url)) {
-    scene = { old_url: opts.old_url, new_url: opts.new_url, old_page: opts.old_page, new_page: opts.new_page };
+    scene = {
+      old_url: opts.old_url,
+      new_url: opts.new_url,
+      old_page: opts.old_page,
+      new_page: opts.new_page,
+    };
   }
-  // Fuzzy match scene by page + callout keywords
   if (!scene && scenes.length && (opts.old_page || opts.new_page)) {
     scene =
       scenes.find(
@@ -724,8 +752,13 @@ function openEvidence(views, opts = {}) {
       ) || null;
   }
 
-  const oldPage = opts.old_page || scene?.old_page || null;
-  const newPage = opts.new_page || scene?.new_page || null;
+  // Content pages vs orientation-only pages (add/remove when one side has no section)
+  let oldPage = opts.old_page || scene?.old_page || null;
+  let newPage = opts.new_page || scene?.new_page || null;
+  const oldContextOnly = !oldPage && !!opts.old_context_page;
+  const newContextOnly = !newPage && !!opts.new_context_page;
+  if (!oldPage && opts.old_context_page) oldPage = opts.old_context_page;
+  if (!newPage && opts.new_context_page) newPage = opts.new_context_page;
 
   modal.classList.remove("hidden");
   const t = modal.querySelector("[data-ev-title]");
@@ -749,32 +782,67 @@ function openEvidence(views, opts = {}) {
     </div>`;
   }
   if (text) {
-    if (before || after) {
-      text.innerHTML =
-        `<p class="evidence-instruction"><strong>What changed (text):</strong></p>` +
-        renderBaPair(before, after);
-    } else {
-      text.innerHTML = "";
-    }
+    text.innerHTML =
+      `<p class="evidence-instruction"><strong>What changed (text):</strong></p>` +
+      renderBaPair(before, after, kind);
   }
 
   const useCrops = !!(scene && (scene.old_url || scene.new_url));
   if (hint) {
-    hint.textContent = useCrops
-      ? "Pre-cropped around the change — left previous, right updated."
-      : "Amber/green/red box marks where the change is. Images are cropped around the match when possible.";
+    if (kind === "removed") {
+      hint.textContent =
+        "Removed content is highlighted on Previous. Updated side intentionally has no matching section — that is the change.";
+    } else if (kind === "added") {
+      hint.textContent =
+        "New content is highlighted on Updated. Previous side has no matching section — that is the change.";
+    } else if (useCrops) {
+      hint.textContent = "Pre-cropped around the change — left previous, right updated.";
+    } else {
+      hint.textContent =
+        "Colored box marks where the change is. Images are cropped around the match when possible.";
+    }
   }
 
-  function setSide(side, page, snippet, cropUrl) {
+  function setSide(side, page, snippet, cropUrl, contextOnly) {
     const img = side === "old" ? oldImg : newImg;
     const lab = side === "old" ? oldLab : newLab;
     const badge = side === "old" ? oldBadge : newBadge;
     const empty = side === "old" ? oldEmpty : newEmpty;
     const mid = side === "old" ? oldMid : newMid;
     const hasPdf = side === "old" ? ev.has_old_pdf : ev.has_new_pdf;
-    const k = side === "old" ? (kind === "added" ? "changed" : kind) : kind;
+    const k = side === "old" ? (kind === "added" ? "changed" : kind === "removed" ? "removed" : kind) : kind;
 
-    if (lab) lab.textContent = page ? `p.${page}` : cropUrl ? "crop" : "—";
+    // Intentional absence (removed from updated / added vs previous)
+    if (!page && !cropUrl) {
+      if (img) img.style.display = "none";
+      if (badge) {
+        badge.hidden = false;
+        badge.textContent =
+          kind === "removed" && side === "new"
+            ? "not on updated"
+            : kind === "added" && side === "old"
+              ? "not on previous"
+              : "n/a";
+      }
+      if (lab) lab.textContent = "—";
+      if (empty) {
+        empty.hidden = false;
+        if (kind === "removed" && side === "new") {
+          empty.innerHTML =
+            "<strong>Removed from the updated document.</strong><br/>That absence is the difference — there is no “after” location to highlight.";
+        } else if (kind === "added" && side === "old") {
+          empty.innerHTML =
+            "<strong>Not on the previous document.</strong><br/>That absence is the difference — there is no “before” location to highlight.";
+        } else {
+          empty.textContent = "No page for this side.";
+        }
+      }
+      return;
+    }
+
+    if (lab) {
+      lab.textContent = page ? `p.${page}${contextOnly ? " (nearby)" : ""}` : cropUrl ? "crop" : "—";
+    }
 
     if (cropUrl) {
       if (img) {
@@ -788,8 +856,10 @@ function openEvidence(views, opts = {}) {
       if (empty) empty.hidden = true;
       return;
     }
+
     if (hasPdf && mid && page) {
-      const q = snippet || (side === "old" ? before : after) || before || after || "";
+      // Only search-highlight when this side owns the content (not mere context)
+      const q = contextOnly ? "" : snippet || (side === "old" ? before : after) || "";
       if (img) {
         img.style.display = "";
         img.src = pageUrl(mid, page, 1.7, {
@@ -799,19 +869,57 @@ function openEvidence(views, opts = {}) {
         });
       }
       if (badge) {
-        badge.hidden = !q;
-        badge.textContent = q ? "highlight = change" : "full page";
+        badge.hidden = false;
+        if (contextOnly) {
+          badge.textContent =
+            kind === "removed" && side === "new"
+              ? "section gone (nearby page)"
+              : kind === "added" && side === "old"
+                ? "section not here yet"
+                : "context page";
+        } else {
+          badge.textContent = q ? "highlight = change" : "full page";
+        }
       }
       if (empty) empty.hidden = true;
       return;
     }
+
     if (img) img.style.display = "none";
     if (badge) badge.hidden = true;
-    if (empty) empty.hidden = false;
+    if (empty) {
+      empty.hidden = false;
+      empty.textContent = "No PDF stored for this side — re-ingest the document.";
+    }
   }
 
-  setSide("old", oldPage, before, scene?.old_url || opts.old_url || "");
-  setSide("new", newPage, after, scene?.new_url || opts.new_url || "");
+  // Removals: only previous has the content. Don't force a fake "updated" highlight.
+  // Additions: only updated has the content.
+  const oldSnippet = kind === "added" ? "" : before;
+  const newSnippet = kind === "removed" ? "" : after;
+  const showOldPage = kind === "added" ? oldPage || opts.old_context_page : oldPage;
+  const showNewPage = kind === "removed" ? null : newPage; // no "where" on new for pure remove
+  // If user wants orientation on updated for a removal, use context page with clear badge
+  const newOrientPage = kind === "removed" ? opts.new_context_page || null : showNewPage;
+  const newIsContext = kind === "removed" && !!newOrientPage;
+
+  setSide(
+    "old",
+    kind === "added" ? opts.old_context_page || null : oldPage,
+    oldSnippet,
+    scene?.old_url || opts.old_url || "",
+    kind === "added" && !!opts.old_context_page && !oldPage
+  );
+  setSide(
+    "new",
+    kind === "removed" ? null : newPage, // intentionally empty for pure removals
+    newSnippet,
+    scene?.new_url || opts.new_url || "",
+    false
+  );
+
+  // Optional: if we have a context page for removed→new, show it under empty message? 
+  // Prefer clear empty over confusing full page. User already found full-page confusing.
 }
 
 function bindReportUi(root, views = {}) {
@@ -901,9 +1009,14 @@ function bindReportUi(root, views = {}) {
         kind: btn.dataset.kind || item.kind || "changed",
         old_page: oldP || item.old_page,
         new_page: newP || item.new_page,
+        old_context_page:
+          parseInt(btn.dataset.oldContextPage || "0", 10) || item.old_context_page || null,
+        new_context_page:
+          parseInt(btn.dataset.newContextPage || "0", 10) || item.new_context_page || null,
         title: title || item.claim || item.title,
-        before: btn.dataset.before || item.before || "",
-        after: btn.dataset.after || item.after || "",
+        // Prefer full text from the item (for heading+body highlight); data-* is truncated
+        before: item.before || btn.dataset.before || "",
+        after: item.after || btn.dataset.after || "",
         old_url: btn.dataset.oldUrl || item.old_url || "",
         new_url: btn.dataset.newUrl || item.new_url || "",
       });

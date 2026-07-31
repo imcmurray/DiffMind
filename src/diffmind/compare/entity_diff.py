@@ -1,7 +1,12 @@
 from __future__ import annotations
 
 from diffmind.models.delta import ChangeClass, ChangeItem
-from diffmind.models.memory import DocumentMemory, ImpactHint
+from diffmind.models.memory import DocumentMemory, Entity, ImpactHint
+
+
+def _primary_section(entity: Entity) -> str | None:
+    """First section where this entity was observed (for page / evidence)."""
+    return entity.section_ids[0] if entity.section_ids else None
 
 
 def diff_entities(old: DocumentMemory, new: DocumentMemory, *, start_id: int = 0) -> list[ChangeItem]:
@@ -19,6 +24,9 @@ def diff_entities(old: DocumentMemory, new: DocumentMemory, *, start_id: int = 0
                     impact=ImpactHint.LOW,
                     title=f"Entity removed: {oe.name}",
                     description=oe.name,
+                    # Wire section + name so "Show where" can highlight the old PDF
+                    section_old=_primary_section(oe),
+                    before=oe.name,
                     source_stage="entity",
                 )
             )
@@ -33,6 +41,9 @@ def diff_entities(old: DocumentMemory, new: DocumentMemory, *, start_id: int = 0
                     impact=ImpactHint.LOW,
                     title=f"Entity added: {ne.name}",
                     description=ne.name,
+                    # Wire section + name so "Show where" can highlight the new PDF
+                    section_new=_primary_section(ne),
+                    after=ne.name,
                     source_stage="entity",
                 )
             )

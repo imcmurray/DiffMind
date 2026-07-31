@@ -15,7 +15,7 @@ from diffmind.models.delta import ChangeClass, ChangeItem, ChangeReport
 from diffmind.models.memory import DocumentMemory, ImpactHint
 from diffmind.report.narrative import polish_report_offline
 from diffmind.util.similarity import token_set_ratio
-from diffmind.util.text import collapse_ws
+from diffmind.util.text import collapse_ws, with_section_heading
 
 
 def fingerprint_similarity(old: DocumentMemory, new: DocumentMemory) -> float:
@@ -68,6 +68,10 @@ def compare_memories(
     for entry in alignment:
         if entry.match_type == "added" and entry.new_id:
             sec = new.sections[entry.new_id]
+            body = (sec.body_text or sec.text_preview or sec.summary or "").strip()
+            # Include heading so After panel + PDF highlight cover "5. Electronic Service"
+            # as well as the body lines under it.
+            after = with_section_heading(sec.title, body) or None
             changes.append(
                 ChangeItem(
                     change_id=f"ch_{n}",
@@ -75,6 +79,7 @@ def compare_memories(
                     impact=ImpactHint.MEDIUM,
                     title=f"Section added: {sec.title}",
                     description=sec.summary or sec.title,
+                    after=after,
                     section_new=entry.new_id,
                     source_stage="align",
                 )
@@ -82,6 +87,8 @@ def compare_memories(
             n += 1
         elif entry.match_type == "removed" and entry.old_id:
             sec = old.sections[entry.old_id]
+            body = (sec.body_text or sec.text_preview or sec.summary or "").strip()
+            before = with_section_heading(sec.title, body) or None
             changes.append(
                 ChangeItem(
                     change_id=f"ch_{n}",
@@ -89,6 +96,7 @@ def compare_memories(
                     impact=ImpactHint.MEDIUM,
                     title=f"Section removed: {sec.title}",
                     description=sec.summary or sec.title,
+                    before=before,
                     section_old=entry.old_id,
                     source_stage="align",
                 )

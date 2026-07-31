@@ -34,3 +34,32 @@ def context_window(text: str, start: int, end: int, pad: int = 48) -> str:
     before = text[lo:start]
     after = text[end:hi]
     return collapse_ws(before + " " + after)
+
+
+def with_section_heading(
+    title: str | None,
+    body: str | None,
+    *,
+    max_chars: int = 1200,
+) -> str:
+    """Title + body for section evidence (heading is part of the change, not just body).
+
+    Avoids double-prepending when the body already starts with the heading.
+    """
+    title = (title or "").strip()
+    body = (body or "").strip()
+    if not title and not body:
+        return ""
+    if not title:
+        text = body
+    elif not body:
+        text = title
+    elif body.casefold().startswith(title.casefold()):
+        text = body
+    elif body.split("\n", 1)[0].strip().casefold() == title.casefold():
+        text = body
+    else:
+        text = f"{title}\n{body}"
+    if len(text) > max_chars:
+        return text[: max_chars - 1].rstrip() + "…"
+    return text

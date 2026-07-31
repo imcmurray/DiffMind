@@ -16,7 +16,8 @@ from typing import Any
 
 from diffmind.compare.align import align_sections
 from diffmind.models.delta import ChangeClass, ChangeReport
-from diffmind.models.memory import DocumentMemory, ImpactHint
+from diffmind.models.memory import DocumentMemory, ImpactHint, SectionMemory
+from diffmind.util.text import with_section_heading
 
 _DATE_RE = re.compile(
     r"\b(?:\d{1,2}[/\-]\d{1,2}[/\-]\d{2,4}|"
@@ -85,6 +86,45 @@ def _page_for_section(mem: DocumentMemory, sid: str | None) -> int | None:
     return mem.sections[sid].page_start
 
 
+def _section_body(mem: DocumentMemory, sid: str | None) -> str:
+    if not sid or sid not in mem.sections:
+        return ""
+    sec = mem.sections[sid]
+    return (sec.body_text or sec.text_preview or sec.summary or "").strip()
+
+
+def _section_capture(mem: DocumentMemory, sid: str | None) -> str:
+    """Heading + body for section evidence (title is part of the change)."""
+    if not sid or sid not in mem.sections:
+        return ""
+    sec: SectionMemory = mem.sections[sid]
+    body = (sec.body_text or sec.text_preview or sec.summary or "").strip()
+    return with_section_heading(sec.title, body)
+
+
+def _entity_by_name(mem: DocumentMemory, name: str | None):
+    """Look up an entity by display name or normalized name."""
+    if not name:
+        return None
+    key = name.casefold().strip()
+    for e in mem.entity_index:
+        if e.name_normalized == key or e.name.casefold().strip() == key:
+            return e
+    return None
+
+
+def _page_for_entity(mem: DocumentMemory, name: str | None) -> int | None:
+    """Resolve first page where an entity appears (via its section_ids)."""
+    ent = _entity_by_name(mem, name)
+    if not ent:
+        return None
+    for sid in ent.section_ids:
+        page = _page_for_section(mem, sid)
+        if page is not None:
+            return page
+    return None
+
+
 def _normalize_items(
     report: ChangeReport,
     old: DocumentMemory,
@@ -98,25 +138,95 @@ def _normalize_items(
         title = c.title or "Change"
         desc = c.description or ""
         why = c.why_it_matters
-        old_page = _page_for_section(old, c.section_old)
-        new_page = _page_for_section(new, c.section_new)
+        section_old = c.section_old
+        section_new = c.section_new
+        old_page = _page_for_section(old, section_old)
+        new_page = _page_for_section(new, section_new)
+
+        # Entity add/remove often lack section_* on older reports — resolve from entity_index
+        cat = _category(c.change_class)
+        if cat == "entity":
+            entity_name = desc or (
+                title.split(":", 1)[-1].strip() if ":" in title else title
+            )
+            if kind == "added":
+                if not after:
+                    after = entity_name
+                if new_page is None:
+                    new_page = _page_for_entity(new, entity_name)
+                if not section_new:
+                    ent = _entity_by_name(new, entity_name)
+                    if ent and ent.section_ids:
+                        section_new = ent.section_ids[0]
+                        if new_page is None:
+                            new_page = _page_for_section(new, section_new)
+            elif kind == "removed":
+                if not before:
+                    before = entity_name
+                if old_page is None:
+                    old_page = _page_for_entity(old, entity_name)
+                if not section_old:
+                    ent = _entity_by_name(old, entity_name)
+                    if ent and ent.section_ids:
+                        section_old = ent.section_ids[0]
+                        if old_page is None:
+                            old_page = _page_for_section(old, section_old)
+
+        # Section add/remove: always prefer heading+body so After/Before and PDF
+        # highlight include e.g. "5. Electronic Service", not only the body under it.
+        if cat == "section" and kind == "added" and section_new:
+            captured = _section_capture(new, section_new)
+            if captured:
+                after = captured
+            elif not after:
+                after = desc or None
+        elif cat == "section" and kind == "removed" and section_old:
+            captured = _section_capture(old, section_old)
+            if captured:
+                before = captured
+            elif not before:
+                before = desc or None
+        else:
+            # Backfill body text for other add/remove so proof panes aren't empty
+            if kind == "removed" and not before:
+                before = _section_body(old, section_old)[:1200] or desc or None
+            if kind == "added" and not after:
+                after = _section_body(new, section_new)[:1200] or desc or None
+
+        # For pure removals there is no "after" section — don't invent a new page
+        # from description. Optional: nearest context page for orientation.
+        new_context_page = None
+        old_context_page = None
+        if kind == "removed" and new_page is None and new.meta.page_count:
+            # Show same page number on updated if it exists (section gone from that area)
+            if old_page and old_page <= new.meta.page_count:
+                new_context_page = old_page
+        if kind == "added" and old_page is None and old.meta.page_count:
+            if new_page and new_page <= old.meta.page_count:
+                old_context_page = new_page
+
         lenses = _lenses_for_item(before, after, kind, title, desc)
         if impact.lower() in ("high", "critical"):
             lenses = sorted(set(lenses) | {"high"})
 
-        # One-line "claim" for the brief
+        # One-line "claim" for the brief — avoid "Added — Section added: X: X body…"
+        label = _core_label(title)
         if kind == "added":
-            claim = f"Added: {title}"
-            if after:
-                claim = f"Added — {title}: {after[:120]}"
+            snip = _snippet_without_heading(after, label)
+            if snip and snip.casefold() != label.casefold():
+                claim = f"Added — {label}: {_short(snip, 120)}"
+            else:
+                claim = f"Added — {label}"
         elif kind == "removed":
-            claim = f"Removed: {title}"
-            if before:
-                claim = f"Removed — {title}: {before[:120]}"
+            snip = _snippet_without_heading(before, label)
+            if snip and snip.casefold() != label.casefold():
+                claim = f"Removed — {label}: {_short(snip, 120)}"
+            else:
+                claim = f"Removed — {label}"
         elif before and after and before != after:
-            claim = f"{title}: “{_short(before, 60)}” → “{_short(after, 60)}”"
+            claim = f"{label}: “{_short(before, 60)}” → “{_short(after, 60)}”"
         else:
-            claim = title if not desc else f"{title} — {_short(desc, 100)}"
+            claim = label if not desc else f"{label} — {_short(desc, 100)}"
 
         items.append(
             {
@@ -135,10 +245,13 @@ def _normalize_items(
                 "change_class": c.change_class.value
                 if hasattr(c.change_class, "value")
                 else str(c.change_class),
-                "section_old": c.section_old,
-                "section_new": c.section_new,
+                "section_old": section_old,
+                "section_new": section_new,
                 "old_page": old_page,
                 "new_page": new_page,
+                # Orientation only when the section itself has no page on that side
+                "old_context_page": old_context_page,
+                "new_context_page": new_context_page,
                 "confidence": c.confidence,
                 "lenses": lenses,
                 "reviewed": False,
@@ -155,6 +268,37 @@ def _normalize_items(
 def _short(s: str, n: int) -> str:
     s = (s or "").replace("\n", " ").strip()
     return s if len(s) <= n else s[: n - 1].rstrip() + "…"
+
+
+# "Section added: Foo" / "Entity removed: Bar" → "Foo" / "Bar" (kind pill already says Added)
+_TITLE_PREFIX_RE = re.compile(
+    r"^(?:Section|Entity|Fact|Table)\s+"
+    r"(?:added|removed|modified|renamed|reordered|changed|moved):\s*",
+    re.I,
+)
+
+
+def _core_label(title: str) -> str:
+    """Subject of the change without the 'Section added:' class prefix."""
+    t = (title or "").strip()
+    core = _TITLE_PREFIX_RE.sub("", t).strip()
+    return core or t
+
+
+def _snippet_without_heading(text: str | None, heading: str | None) -> str:
+    """Drop a leading heading from capture text so claims don't repeat it."""
+    t = (text or "").strip()
+    if not t:
+        return ""
+    h = (heading or "").strip()
+    if not h:
+        return t
+    if t.casefold().startswith(h.casefold()):
+        return t[len(h) :].lstrip(" \n\r\t:.-–—").strip()
+    lines = t.splitlines()
+    if lines and lines[0].strip().casefold() == h.casefold():
+        return "\n".join(lines[1:]).strip()
+    return t
 
 
 def build_brief(items: list[dict[str, Any]], report: ChangeReport) -> dict[str, Any]:
