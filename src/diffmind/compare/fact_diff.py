@@ -29,9 +29,12 @@ def diff_facts(
     matched_old_ids: set[str] = set()
     matched_new_ids: set[str] = set()
 
-    for entry in alignment:
-        if entry.match_type != "aligned" or not entry.old_id or not entry.new_id:
-            continue
+    pairs = [
+        entry
+        for entry in alignment
+        if entry.match_type == "aligned" and entry.old_id and entry.new_id
+    ]
+    for entry in pairs:
         ofacts = old_by.get(entry.old_id, [])
         nfacts = new_by.get(entry.new_id, [])
         pair_changes, mo, mn = _diff_pair(ofacts, nfacts, entry.old_id, entry.new_id, n)
@@ -40,33 +43,86 @@ def diff_facts(
         matched_old_ids |= mo
         matched_new_ids |= mn
 
-    # fact_moved: same fact_key different sections
-    old_key_map = {f.fact_key: f for f in old.fact_ledger if f.fact_id not in matched_old_ids}
-    new_key_map = {f.fact_key: f for f in new.fact_ledger if f.fact_id not in matched_new_ids}
-    for key, of in list(old_key_map.items()):
-        nf = new_key_map.get(key)
-        if nf and of.section_id != nf.section_id:
-            changes.append(
-                ChangeItem(
-                    change_id=f"ch_{n}",
-                    change_class=ChangeClass.FACT_MOVED,
-                    impact=ImpactHint.LOW,
-                    title=f"Fact moved: {of.label}",
-                    description=f"Same value moved sections ({of.section_id} → {nf.section_id})",
-                    before=of.value_raw,
-                    after=nf.value_raw,
-                    section_old=of.section_id,
-                    section_new=nf.section_id,
-                    fact_type=of.fact_type,
-                    related_ids=[of.fact_id, nf.fact_id, f"key:{of.fact_key}"],
-                    source_stage="fact",
-                )
+    # fact_moved: same fact_key left over on both sides. Alignment did not pair
+    # these sections; section ids are positional, so they are not compared.
+    leftover_new = _facts_by_key(new.fact_ledger, matched_new_ids)
+    for of in old.fact_ledger:
+        if of.fact_id in matched_old_ids:
+            continue
+        candidates = leftover_new.get(of.fact_key)
+        if not candidates:
+            continue
+        nf = candidates.pop(0)
+        changes.append(
+            ChangeItem(
+                change_id=f"ch_{n}",
+                change_class=ChangeClass.FACT_MOVED,
+                impact=ImpactHint.LOW,
+                title=f"Fact moved: {of.label}",
+                description=f"Same value moved sections ({of.section_id} → {nf.section_id})",
+                before=of.value_raw,
+                after=nf.value_raw,
+                section_old=of.section_id,
+                section_new=nf.section_id,
+                fact_type=of.fact_type,
+                related_ids=[of.fact_id, nf.fact_id, f"key:{of.fact_key}"],
+                source_stage="fact",
             )
-            n += 1
-            matched_old_ids.add(of.fact_id)
-            matched_new_ids.add(nf.fact_id)
+        )
+        n += 1
+        matched_old_ids.add(of.fact_id)
+        matched_new_ids.add(nf.fact_id)
+
+    # removals and additions: only what is still unmatched in aligned pairs
+    for entry in pairs:
+        for of in old_by.get(entry.old_id, []):
+            if of.fact_id not in matched_old_ids:
+                changes.append(_removed(of, entry.old_id, n))
+                n += 1
+        for nf in new_by.get(entry.new_id, []):
+            if nf.fact_id not in matched_new_ids:
+                changes.append(_added(nf, entry.new_id, n))
+                n += 1
 
     return changes
+
+
+def _facts_by_key(facts: list[Fact], exclude: set[str]) -> dict[str, list[Fact]]:
+    out: dict[str, list[Fact]] = {}
+    for f in facts:
+        if f.fact_id not in exclude:
+            out.setdefault(f.fact_key, []).append(f)
+    return out
+
+
+def _removed(of: Fact, old_sid: str, n: int) -> ChangeItem:
+    return ChangeItem(
+        change_id=f"ch_{n}",
+        change_class=ChangeClass.FACT_REMOVED,
+        impact=of.impact_hint if of.impact_hint != ImpactHint.UNKNOWN else ImpactHint.MEDIUM,
+        title=f"Removed {of.fact_type.value}: {of.label}",
+        description=of.value_raw,
+        before=of.value_raw,
+        section_old=old_sid,
+        fact_type=of.fact_type,
+        related_ids=[of.fact_id, f"key:{of.fact_key}"],
+        source_stage="fact",
+    )
+
+
+def _added(nf: Fact, new_sid: str, n: int) -> ChangeItem:
+    return ChangeItem(
+        change_id=f"ch_{n}",
+        change_class=ChangeClass.FACT_ADDED,
+        impact=nf.impact_hint if nf.impact_hint != ImpactHint.UNKNOWN else ImpactHint.MEDIUM,
+        title=f"Added {nf.fact_type.value}: {nf.label}",
+        description=nf.value_raw,
+        after=nf.value_raw,
+        section_new=new_sid,
+        fact_type=nf.fact_type,
+        related_ids=[nf.fact_id, f"key:{nf.fact_key}"],
+        source_stage="fact",
+    )
 
 
 def _diff_pair(
@@ -81,13 +137,13 @@ def _diff_pair(
     matched_o: set[str] = set()
     matched_n: set[str] = set()
 
-    # exact key match → unchanged
-    new_by_key = {f.fact_key: f for f in nfacts}
+    # exact key match, one to one → unchanged
+    new_by_key = _facts_by_key(nfacts, set())
     for of in ofacts:
-        nf = new_by_key.get(of.fact_key)
-        if nf:
+        candidates = new_by_key.get(of.fact_key)
+        if candidates:
             matched_o.add(of.fact_id)
-            matched_n.add(nf.fact_id)
+            matched_n.add(candidates.pop(0).fact_id)
 
     # value-change via anchor_key
     def anchors(facts: list[Fact], exclude: set[str]) -> dict[str, list[Fact]]:
@@ -180,43 +236,5 @@ def _diff_pair(
             matched_o.add(of.fact_id)
             matched_n.add(best.fact_id)
             used_n.add(best.fact_id)
-
-    for of in ofacts:
-        if of.fact_id not in matched_o:
-            changes.append(
-                ChangeItem(
-                    change_id=f"ch_{n}",
-                    change_class=ChangeClass.FACT_REMOVED,
-                    impact=of.impact_hint if of.impact_hint != ImpactHint.UNKNOWN else ImpactHint.MEDIUM,
-                    title=f"Removed {of.fact_type.value}: {of.label}",
-                    description=of.value_raw,
-                    before=of.value_raw,
-                    section_old=old_sid,
-                    fact_type=of.fact_type,
-                    related_ids=[of.fact_id, f"key:{of.fact_key}"],
-                    source_stage="fact",
-                )
-            )
-            n += 1
-            matched_o.add(of.fact_id)
-
-    for nf in nfacts:
-        if nf.fact_id not in matched_n:
-            changes.append(
-                ChangeItem(
-                    change_id=f"ch_{n}",
-                    change_class=ChangeClass.FACT_ADDED,
-                    impact=nf.impact_hint if nf.impact_hint != ImpactHint.UNKNOWN else ImpactHint.MEDIUM,
-                    title=f"Added {nf.fact_type.value}: {nf.label}",
-                    description=nf.value_raw,
-                    after=nf.value_raw,
-                    section_new=new_sid,
-                    fact_type=nf.fact_type,
-                    related_ids=[nf.fact_id, f"key:{nf.fact_key}"],
-                    source_stage="fact",
-                )
-            )
-            n += 1
-            matched_n.add(nf.fact_id)
 
     return changes, matched_o, matched_n
