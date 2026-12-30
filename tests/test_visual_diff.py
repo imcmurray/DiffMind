@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import pytest
 from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas
 
@@ -284,3 +285,188 @@ def test_visual_diff_ignores_footer_noise(tmp_path: Path):
     # But layered meta should report template chrome change
     assert result.layers.get("template_changed") is True
     assert result.layers.get("template_only_delta") is True
+    assert result.entry_stats["unchanged"] >= 1
+    assert result.scenes == []
+
+
+# --- Altered hearings must be reported as changed ---------------------------
+
+_DOCKET = "26-00101"
+_HEADER = f"01:30 PM {_DOCKET} Avery Placeholder"
+_CONTROL = [
+    "02:30 PM 26-00202 Blair Sample",
+    "Matter: Status conference",
+    "Comment: set at the request of counsel",
+]
+_LONG_HEARING = [
+    _HEADER,
+    "Matter: Motion for relief from the automatic stay regarding collateral",
+    "Comment: the parties reported that discussions remain ongoing and that they",
+    "expect to file a proposed stipulation before the next setting, and also that",
+    "the request for interim relief was granted pending further order of court",
+]
+
+
+def _hearing_pdf(path: Path, hearings: list[list[str]]) -> None:
+    """One drawn string per line; the first is 'time docket name'."""
+    c = canvas.Canvas(str(path), pagesize=letter)
+    c.setFont("Helvetica", 11)
+    y = 700
+    for hearing in hearings:
+        for line in hearing:
+            c.drawString(72, y, line)
+            y -= 14
+        y -= 28
+    c.save()
+
+
+def _compare(tmp_path: Path, old: list[list[str]], new: list[list[str]]):
+    old_p = tmp_path / "old.pdf"
+    new_p = tmp_path / "new.pdf"
+    _hearing_pdf(old_p, old)
+    _hearing_pdf(new_p, new)
+    return build_visual_diff(old_p, new_p, tmp_path / "vis")
+
+
+def _assert_one_change(result) -> str:
+    """Exactly the altered hearing changed; returns its bullets joined."""
+    stats = result.entry_stats
+    assert stats["changed"] == 1, stats
+    assert stats["unchanged"] == 1, stats
+    assert stats["added"] == 0, stats
+    assert stats["removed"] == 0, stats
+    assert len(result.scenes) == 1, result.scenes
+    scene = result.scenes[0]
+    assert scene["kind"] == "changed"
+    assert _DOCKET in scene["label"]
+    return "\n".join(scene["bullets"])
+
+
+def test_word_changed_after_160_chars(tmp_path: Path):
+    altered = _LONG_HEARING[:-1] + [_LONG_HEARING[-1].replace("granted", "denied")]
+    result = _compare(tmp_path, [_LONG_HEARING, _CONTROL], [altered, _CONTROL])
+
+    # Precondition: the difference is invisible to the fingerprint
+    pair = []
+    for name in ("old.pdf", "new.pdf"):
+        entries = cluster_entries(extract_lines(tmp_path / name))
+        matches = [e for e in entries if _DOCKET in e.text]
+        assert len(matches) == 1
+        pair.append(matches[0])
+    old_e, new_e = pair
+    assert old_e.text[:160] == new_e.text[:160]
+    assert old_e.fingerprint == new_e.fingerprint
+    assert old_e.text != new_e.text
+
+    bullets = _assert_one_change(result)
+    assert "granted" in bullets
+    assert "denied" in bullets
+
+
+def test_stricken_line_added(tmp_path: Path):
+    altered = _LONG_HEARING + ["Stricken from the calendar"]
+    result = _compare(tmp_path, [_LONG_HEARING, _CONTROL], [altered, _CONTROL])
+    assert len("\n".join(_LONG_HEARING)) > 160
+    assert "Marked stricken on updated calendar" in _assert_one_change(result)
+
+
+def test_comment_line_removed(tmp_path: Path):
+    without = [_HEADER, "Matter: Motion to continue", "Trustee: Casey Example"]
+    with_comment = without + ["Comment: debtor to supply records"]
+    result = _compare(tmp_path, [with_comment, _CONTROL], [without, _CONTROL])
+    bullets = _assert_one_change(result)
+    assert any(b.startswith("Comment removed") for b in bullets.split("\n")), bullets
+
+
+def test_one_word_added(tmp_path: Path):
+    old = [_HEADER, "Matter: Motion to continue", "Trustee: Casey Example"]
+    new = [_HEADER, "Matter: Amended Motion to continue", "Trustee: Casey Example"]
+    result = _compare(tmp_path, [old, _CONTROL], [new, _CONTROL])
+    assert "Amended" in _assert_one_change(result)
+
+
+def test_spacing_and_case_only_is_unchanged(tmp_path: Path):
+    old = [_HEADER, "Matter: Motion to continue", "Comment: debtor to supply records"]
+    new = [
+        "01:30 PM   26-00101   AVERY PLACEHOLDER",
+        "MATTER:  motion   TO Continue",
+        "comment:   Debtor to  SUPPLY records",
+    ]
+    result = _compare(tmp_path, [old, _CONTROL], [new, _CONTROL])
+    stats = result.entry_stats
+    assert stats["changed"] == 0, stats
+    assert stats["added"] == 0, stats
+    assert stats["removed"] == 0, stats
+    assert stats["unchanged"] == 2, stats
+    assert result.scenes == []
+
+
+def _unit(text: str, *, bbox=(40, 100, 500, 160), fingerprint: str = "same"):
+    from diffmind.visual.pdf_visual_diff import EntryUnit
+
+    return EntryUnit(page=0, lines=[], text=text, fingerprint=fingerprint, bbox=bbox)
+
+
+_BASE = f"{_HEADER}\nMatter: Motion to continue\nComment: debtor to supply records"
+
+
+def _scenes(old, new):
+    from diffmind.visual.pdf_visual_diff import build_scenes
+
+    return build_scenes(old, new)
+
+
+def test_build_scenes_equal_fingerprint_and_subset_text_is_changed():
+    """Word-subset text scores 100 and the fingerprints match; still a change."""
+    scenes, stats = _scenes([_unit(_BASE)], [_unit(_BASE + "\nrecords debtor")])
+    assert stats["changed"] == 1, stats
+    assert stats["unchanged"] == 0, stats
+    assert [s.kind for s in scenes] == ["changed"]
+
+
+def test_build_scenes_punctuation_difference_is_changed():
+    scenes, stats = _scenes([_unit(_BASE)], [_unit(_BASE + ".")])
+    assert stats["changed"] == 1, stats
+    assert len(scenes) == 1
+
+
+def test_build_scenes_wrapping_and_case_with_unequal_fingerprints_is_unchanged():
+    rewrapped = _BASE.upper().replace("\n", "  ").replace("TO ", "TO\n")
+    scenes, stats = _scenes(
+        [_unit(_BASE, fingerprint="a")], [_unit(rewrapped, fingerprint="b")]
+    )
+    assert scenes == []
+    assert stats == {**stats, "changed": 0, "unchanged": 1, "added": 0, "removed": 0}
+
+
+@pytest.mark.parametrize("tall_side", ["old", "new"])
+def test_build_scenes_tall_differing_pair_is_skipped(tall_side: str):
+    tall = (40, 100, 500, 400)
+    ok = (40, 100, 500, 160)
+    old = _unit(_BASE, bbox=tall if tall_side == "old" else ok)
+    new = _unit(_BASE + " promptly", bbox=tall if tall_side == "new" else ok)
+    scenes, stats = _scenes([old], [new])
+    assert scenes == []
+    assert all(v == 0 for v in stats.values()), stats
+
+
+def test_build_scenes_tall_identical_hearing_counts_unchanged():
+    tall = (40, 100, 500, 400)
+    scenes, stats = _scenes([_unit(_BASE, bbox=tall)], [_unit(_BASE, bbox=tall)])
+    assert scenes == []
+    assert stats["unchanged"] == 1, stats
+    assert stats["changed"] == 0, stats
+
+
+@pytest.mark.parametrize("suffix", ["", " revised"])
+def test_build_scenes_non_hearing_pair_is_not_counted(suffix: str):
+    text = "General courtroom procedures and seating information for visitors"
+    scenes, stats = _scenes([_unit(text)], [_unit(text + suffix)])
+    assert scenes == []
+    assert all(v == 0 for v in stats.values()), stats
+
+
+def test_build_scenes_empty_inputs():
+    scenes, stats = _scenes([], [])
+    assert scenes == []
+    assert all(v == 0 for v in stats.values()), stats

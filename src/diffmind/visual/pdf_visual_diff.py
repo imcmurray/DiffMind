@@ -694,18 +694,14 @@ def build_scenes(
     scenes: list[ChangeScene] = []
     n = 0
 
-    for o, n_ent, sc in pairs:
-        if o.fingerprint == n_ent.fingerprint or sc >= 0.98:
+    for o, n_ent, _score in pairs:  # the score is for matching only
+        if normalize_text(o.text) == normalize_text(n_ent.text):
             if _is_hearing_entry(o):
                 stats["unchanged"] += 1
             continue
         if not (_bbox_ok(o.bbox) and _bbox_ok(n_ent.bbox)):
             continue
         if not (_is_hearing_entry(o) or _is_hearing_entry(n_ent)):
-            continue
-        # Same text after normalize? skip (fingerprint path already covers most)
-        if normalize_text(o.text) == normalize_text(n_ent.text):
-            stats["unchanged"] += 1
             continue
         stats["changed"] += 1
 
