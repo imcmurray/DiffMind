@@ -1,14 +1,53 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
 import shutil
 import uuid
+from collections.abc import Callable
 from pathlib import Path
+from typing import BinaryIO
 
 from diffmind.models.memory import DocumentMemory
 from diffmind.store import index as idx
 from diffmind.store.migrate import migrate_memory
 from diffmind.store.paths import memories_dir, memory_dir, memory_json_path
+
+log = logging.getLogger(__name__)
+
+
+def _replace_file(dest: Path, write: Callable[[BinaryIO, Path], None]) -> None:
+    """Fill a temporary file beside dest, flush it to disk, then swap it in."""
+    tmp = dest.with_name(f".{dest.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with open(tmp, "xb") as f:
+            write(f, tmp)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, dest)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _copy_file(src: Path, dest: Path) -> None:
+    """Copy src (content and metadata) over dest by way of _replace_file."""
+    # Opening a pipe would block, so refuse it up front (as shutil.copy2 does)
+    if src.is_fifo():
+        raise shutil.SpecialFileError(f"{src} is a named pipe")
+
+    def write(out: BinaryIO, tmp: Path) -> None:
+        with open(src, "rb") as source:
+            shutil.copyfileobj(source, out)
+        # Flush first so a later write cannot reset the copied modification time
+        out.flush()
+        shutil.copystat(src, tmp)
+
+    _replace_file(dest, write)
 
 
 class MemoryStore:
@@ -25,24 +64,30 @@ class MemoryStore:
 
         # Keep a local copy of the PDF for visual diffs (source path may vanish)
         pdf_dest = d / "document.pdf"
-        src = Path(source_pdf) if source_pdf else None
-        if src is None and mem.meta.source_path:
-            cand = Path(mem.meta.source_path)
-            if cand.is_file():
-                src = cand
-        if src is not None and src.is_file():
-            if not pdf_dest.is_file() or src.resolve() != pdf_dest.resolve():
-                try:
-                    shutil.copy2(src, pdf_dest)
-                    mem.meta.source_path = str(pdf_dest)
-                except OSError:
-                    pass
+        previous_source_path = mem.meta.source_path
+        try:
+            src = Path(source_pdf) if source_pdf else None
+            if src is None and mem.meta.source_path:
+                cand = Path(mem.meta.source_path)
+                if cand.is_file():
+                    src = cand
+            if src is not None:
+                stored = src.is_file() and pdf_dest.is_file()
+                if not (stored and src.resolve() == pdf_dest.resolve()):
+                    _copy_file(src, pdf_dest)
+                mem.meta.source_path = str(pdf_dest)
+        except OSError as e:
+            mem.meta.source_path = str(pdf_dest) if pdf_dest.is_file() else None
+            # Class name only: the message and traceback can carry file names
+            log.warning("Could not copy the PDF for memory %s: %s", mid, type(e).__name__)
 
         path = memory_json_path(self.home, mid)
-        path.write_text(
-            mem.model_dump_json(indent=2),
-            encoding="utf-8",
-        )
+        try:
+            data = mem.model_dump_json(indent=2).encode("utf-8")
+            _replace_file(path, lambda out, _tmp: out.write(data))
+        except BaseException:
+            mem.meta.source_path = previous_source_path
+            raise
         idx.upsert_memory(self.home, mem)
         return path
 
