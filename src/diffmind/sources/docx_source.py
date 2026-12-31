@@ -1,9 +1,42 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from diffmind.models.extracted import ExtractedBlock, ExtractedDocument
 from diffmind.sources.base import SourceError
+
+if TYPE_CHECKING:
+    from docx.table import Table
+
+
+def _table_lines(table: Table) -> Iterator[str]:
+    """Yield a table's text rows, each followed by the rows of its nested tables."""
+    from docx.table import _Cell
+
+    # Grid columns where the previous row has a cell that is part of a vertical merge.
+    open_merges: set[int] = set()
+    for row in table.rows:
+        col = row.grid_cols_before
+        row_merges: set[int] = set()
+        cells: list[_Cell] = []
+        # Physical cells, not row.cells, which repeats a merged cell per grid position.
+        for tc in row._tr.tc_lst:
+            if tc.vMerge is not None:
+                row_merges.add(col)
+            if tc.vMerge != "continue" or col not in open_merges:
+                cells.append(_Cell(tc, table))
+            col += tc.grid_span
+        open_merges = row_merges
+
+        texts = [(c.text or "").strip() for c in cells]
+        line = " | ".join(t for t in texts if t)
+        if line:
+            yield line
+        for cell in cells:
+            for nested in cell.tables:
+                yield from _table_lines(nested)
 
 
 def load_docx(path: str | Path, *, max_file_mb: float = 50.0) -> ExtractedDocument:
@@ -17,6 +50,7 @@ def load_docx(path: str | Path, *, max_file_mb: float = 50.0) -> ExtractedDocume
 
     try:
         from docx import Document
+        from docx.table import Table
     except ImportError as e:
         raise SourceError("python-docx is not installed") from e
 
@@ -27,14 +61,22 @@ def load_docx(path: str | Path, *, max_file_mb: float = 50.0) -> ExtractedDocume
 
     blocks: list[ExtractedBlock] = []
     text_parts: list[str] = []
-    for para in doc.paragraphs:
-        text = (para.text or "").strip()
+    # Paragraphs and tables in body order, so a table stays under its heading.
+    for item in doc.iter_inner_content():
+        if isinstance(item, Table):
+            # Tables → plain text rows (resume skill grids, etc.)
+            for line in _table_lines(item):
+                blocks.append(ExtractedBlock(text=line, page=1, font_size=11.0))
+                text_parts.append(line)
+            continue
+
+        text = (item.text or "").strip()
         if not text:
             continue
-        style_name = (para.style.name if para.style is not None else "") or ""
+        style_name = (item.style.name if item.style is not None else "") or ""
         is_heading = style_name.lower().startswith("heading")
         is_bold = False
-        for run in para.runs:
+        for run in item.runs:
             if run.bold:
                 is_bold = True
                 break
@@ -48,15 +90,6 @@ def load_docx(path: str | Path, *, max_file_mb: float = 50.0) -> ExtractedDocume
             )
         )
         text_parts.append(text)
-
-    # Tables → plain text rows (resume skill grids, etc.)
-    for table in doc.tables:
-        for row in table.rows:
-            cells = [(c.text or "").strip() for c in row.cells]
-            line = " | ".join(c for c in cells if c)
-            if line:
-                blocks.append(ExtractedBlock(text=line, page=1, font_size=11.0))
-                text_parts.append(line)
 
     full_text = "\n\n".join(text_parts).strip()
     if len(full_text) < 20:
