@@ -87,6 +87,9 @@ def merge_changes(stage12: list[ChangeItem], semantic: list[ChangeItem]) -> list
 def collapse_section_scoped(changes: list[ChangeItem]) -> list[ChangeItem]:
     """One card per section-level event: fold nested entity/table/fact deltas in.
 
+    Entities, tables and facts fold when they cite the section's own id. Only
+    entities may also fold by name appearing in the section title.
+
     Example: SECTION_ADDED \"5. Electronic Service\" plus ENTITY_ADDED \"Electronic
     Service\" both describe the same insert — keep the section card only.
     """
@@ -102,7 +105,7 @@ def collapse_section_scoped(changes: list[ChangeItem]) -> list[ChangeItem]:
         return changes
 
     def _name_of(c: ChangeItem) -> str:
-        # Entity/fact titles look like "Entity added: Foo" — prefer description/after
+        # Entity titles look like "Entity added: Foo" — prefer description/after
         raw = (c.description or c.after or c.before or "").strip()
         if raw:
             return raw.casefold()
@@ -117,8 +120,10 @@ def collapse_section_scoped(changes: list[ChangeItem]) -> list[ChangeItem]:
         # Strongest: nested change cites the same section id as a section add
         if c.section_new and c.section_new in section_adds:
             return section_adds[c.section_new]
-        # Fallback: entity/fact name appears in the section-add title
+        # Fallback (entities only): name appears in the section-add title
         # (e.g. entity "Electronic Service" + "Section added: 5. Electronic Service")
+        if c.change_class is not ChangeClass.ENTITY_ADDED:
+            return None
         name = _name_of(c)
         if len(name) < 4:
             return None
@@ -130,6 +135,8 @@ def collapse_section_scoped(changes: list[ChangeItem]) -> list[ChangeItem]:
     def _parent_rem(c: ChangeItem) -> ChangeItem | None:
         if c.section_old and c.section_old in section_rems:
             return section_rems[c.section_old]
+        if c.change_class is not ChangeClass.ENTITY_REMOVED:
+            return None
         name = _name_of(c)
         if len(name) < 4:
             return None
